@@ -15,6 +15,21 @@ type GrabRepository struct{ s *Store }
 
 func (s *Store) Grabs() *GrabRepository { return &GrabRepository{s: s} }
 
+// LastReleaseError also finds errors from a season pack anchored to another episode of the series.
+func (r *GrabRepository) LastReleaseError(ctx context.Context, subject model.SubjectType, id, releaseID int64) (string, error) {
+	var lastError string
+	var err = r.s.ro.QueryRowContext(ctx, `SELECT g.last_error FROM grabs g
+ WHERE g.subject_type=? AND g.release_id=? AND g.last_error<>''
+   AND g.subject_id IN (SELECT ? UNION ALL SELECT anchor.id FROM episodes anchor
+     WHERE ?='episode' AND anchor.series_id=(SELECT series_id FROM episodes WHERE id=?))
+ ORDER BY g.updated_at DESC,g.id DESC LIMIT 1`, subject, releaseID, id, subject, id).Scan(&lastError)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return lastError, err
+}
+
 func (r *GrabRepository) Create(ctx context.Context, in model.Grab) (model.Grab, error) {
 	if !in.SubjectType.ValidItem() || in.SubjectID <= 0 || in.ReleaseID <= 0 {
 		return in, errors.New("grab requires a valid subject and release")

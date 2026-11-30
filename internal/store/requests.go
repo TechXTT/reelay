@@ -197,6 +197,24 @@ const requestDownloadWait = `CASE WHEN g.last_error='' THEN 0
  WHEN g.state IN ('completed','importing') THEN 2
  ELSE 1 END`
 
+const requestEpisodeScope = `(mr.monitor_mode<>'' OR mr.seasons_json='[]' OR ep.season IN (SELECT value FROM json_each(mr.seasons_json)))
+ AND (NOT EXISTS(SELECT 1 FROM series_trials t WHERE t.request_id=mr.id AND t.decision<>'continue')
+      OR EXISTS(SELECT 1 FROM series_trial_episodes te WHERE te.request_id=mr.id AND te.episode_id=ep.id))`
+
+func (r *RequestRepository) DiagnosticEpisodes(ctx context.Context, request model.MediaRequest, limit int) ([]model.Episode, error) {
+	var rows, err = r.s.ro.QueryContext(ctx, selectEpisodeSQL+` ep
+ WHERE ep.series_id=? AND ep.state NOT IN ('unmonitored','imported')
+   AND EXISTS(SELECT 1 FROM media_requests mr JOIN series sr ON sr.id=mr.subject_id AND sr.tmdb_id=mr.tmdb_id
+     WHERE mr.id=? AND mr.subject_type='series' AND sr.id=ep.series_id AND sr.tmdb_id=? AND `+requestEpisodeScope+`)
+ ORDER BY CASE WHEN ep.state IN ('failed','import_failed') OR ep.last_error<>'' THEN 0 ELSE 1 END,
+   ep.season,ep.number LIMIT ?`, request.SubjectID, request.ID, request.TMDBID, limit)
+
+	if err != nil {
+		return nil, fmt.Errorf("list request %d diagnostic episodes: %w", request.ID, err)
+	}
+	return collectRows(rows, scanEpisode)
+}
+
 // searchHoldCode is the hold kind of an item's latest transition: 1 for an
 // indexer outage, 2 for a download client outage, 3 for disk space. It never
 // carries the hold detail, which may name hosts or paths.
@@ -215,20 +233,21 @@ func (r *RequestRepository) ListPage(ctx context.Context, serverID, userID strin
 	}
 	rows, err := r.s.ro.QueryContext(ctx, `WITH selected_requests AS MATERIALIZED (
  SELECT * FROM media_requests mr WHERE server_id=? AND user_id=? AND (?=0 OR (cancelled_at IS NULL AND (
- EXISTS(SELECT 1 FROM movies m WHERE mr.subject_type='movie' AND m.id=mr.subject_id AND m.tmdb_id=mr.tmdb_id AND m.state IN ('failed','import_failed'))
- OR EXISTS(SELECT 1 FROM series sr JOIN episodes ep ON ep.series_id=sr.id WHERE mr.subject_type='series' AND sr.id=mr.subject_id AND sr.tmdb_id=mr.tmdb_id AND ep.state IN ('failed','import_failed') AND (mr.monitor_mode<>'' OR mr.seasons_json='[]' OR ep.season IN (SELECT value FROM json_each(mr.seasons_json))) AND (NOT EXISTS(SELECT 1 FROM series_trials t WHERE t.request_id=mr.id AND t.decision<>'continue') OR EXISTS(SELECT 1 FROM series_trial_episodes te WHERE te.request_id=mr.id AND te.episode_id=ep.id)))
+ (mr.subject_type='movie' AND NOT EXISTS(SELECT 1 FROM movies m WHERE m.id=mr.subject_id AND m.tmdb_id=mr.tmdb_id AND m.state NOT IN ('failed','import_failed')))
+ OR (mr.subject_type='series' AND (
+   NOT EXISTS(SELECT 1 FROM series sr WHERE sr.id=mr.subject_id AND sr.tmdb_id=mr.tmdb_id)
+   OR EXISTS(SELECT 1 FROM series sr JOIN episodes ep ON ep.series_id=sr.id WHERE sr.id=mr.subject_id AND sr.tmdb_id=mr.tmdb_id AND ep.state IN ('failed','import_failed') AND `+requestEpisodeScope+`)
+ ))
  ))) ORDER BY requested_at DESC,id DESC LIMIT ? OFFSET ?
 ), selected_series AS MATERIALIZED (
- SELECT request.id AS request_id,sr.id AS subject_id,request.seasons_json,request.monitor_mode FROM selected_requests request JOIN series sr ON sr.id=request.subject_id AND sr.tmdb_id=request.tmdb_id
+ SELECT request.id,sr.id AS subject_id,request.seasons_json,request.monitor_mode FROM selected_requests request JOIN series sr ON sr.id=request.subject_id AND sr.tmdb_id=request.tmdb_id
  WHERE request.subject_type='series'
 ), selected_movies AS MATERIALIZED (
  SELECT DISTINCT m.id AS subject_id FROM selected_requests request JOIN movies m ON m.id=request.subject_id AND m.tmdb_id=request.tmdb_id
  WHERE request.subject_type='movie'
 ), selected_episodes AS MATERIALIZED (
- SELECT selected.request_id,ep.* FROM selected_series selected JOIN episodes ep ON ep.series_id=selected.subject_id
- WHERE (selected.monitor_mode<>'' OR selected.seasons_json='[]' OR ep.season IN (SELECT value FROM json_each(selected.seasons_json)))
-   AND (NOT EXISTS(SELECT 1 FROM series_trials t WHERE t.request_id=selected.request_id AND t.decision<>'continue')
-        OR EXISTS(SELECT 1 FROM series_trial_episodes te WHERE te.request_id=selected.request_id AND te.episode_id=ep.id))
+ SELECT mr.id AS request_id,ep.* FROM selected_series mr JOIN episodes ep ON ep.series_id=mr.subject_id
+ WHERE `+requestEpisodeScope+`
 ), episode_summary AS (
  SELECT ep.request_id,COUNT(*) AS total,
         SUM(CASE WHEN ep.state='imported' THEN 1 ELSE 0 END) AS imported,

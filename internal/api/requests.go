@@ -70,6 +70,12 @@ func (s *Server) describeRequestWait(request *model.MediaRequest, incidents []st
 	if request.CancelledAt != nil {
 		return
 	}
+	if request.State == "missing" {
+		request.NeedsAction = true
+		request.WaitingFor = "The requested title was removed from Reelay."
+		request.ActionHint = "Request the title again to resume tracking it."
+		return
+	}
 	switch {
 	case request.DownloadWait != "":
 		observed := request.WaitObservedAt.Add(s.cfg.Schedules.StatusInterval.Duration)

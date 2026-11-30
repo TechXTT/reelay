@@ -277,6 +277,8 @@ export interface RequestListResponse {
 }
 
 export interface StateTransition {
+  from_state?: string;
+  to_state: string;
   reason: string;
   detail?: string;
   at: string;
@@ -293,6 +295,7 @@ export interface DiagnosticSubject {
   title: string;
   state: string;
   error: string;
+  grab_error?: string;
   search_attempts: number;
   next_search_at?: string;
   last_search_at?: string;
@@ -302,6 +305,8 @@ export interface DiagnosticSubject {
 
 export interface DiagnosticsResponse {
   subjects: DiagnosticSubject[];
+  subject_limit: number;
+  candidate_limit: number;
 }
 
 export interface MetadataMatch {

@@ -45,9 +45,13 @@ func (r *DecisionRepository) ReplaceCandidates(ctx context.Context, subject mode
 }
 
 func (r *DecisionRepository) Candidates(ctx context.Context, subject model.SubjectType, id int64) ([]model.CandidateEvaluation, error) {
+	return r.CandidatesLimit(ctx, subject, id, -1)
+}
+
+func (r *DecisionRepository) CandidatesLimit(ctx context.Context, subject model.SubjectType, id int64, limit int) ([]model.CandidateEvaluation, error) {
 	rows, err := r.s.ro.QueryContext(ctx, `SELECT id, release_id, accepted,
  reason_code, reason, score, evaluated_at FROM candidate_evaluations
- WHERE subject_type=? AND subject_id=? ORDER BY accepted DESC, score DESC, id`, subject, id)
+ WHERE subject_type=? AND subject_id=? ORDER BY accepted DESC, score DESC, id LIMIT ?`, subject, id, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list candidates: %w", err)
 	}

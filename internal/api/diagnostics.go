@@ -19,16 +19,18 @@ type diagnosticCandidate struct {
 }
 
 type diagnosticSubject struct {
-	Type           model.SubjectType       `json:"type"`
-	ID             int64                   `json:"id"`
-	Title          string                  `json:"title"`
-	State          model.ItemState         `json:"state"`
-	Error          string                  `json:"error"`
-	SearchAttempts int                     `json:"search_attempts"`
-	NextSearchAt   *time.Time              `json:"next_search_at,omitempty"`
-	LastSearchAt   *time.Time              `json:"last_search_at,omitempty"`
-	History        []model.StateTransition `json:"history"`
-	Candidates     []diagnosticCandidate   `json:"candidates"`
+	Type            model.SubjectType       `json:"type"`
+	ID              int64                   `json:"id"`
+	Title           string                  `json:"title"`
+	State           model.ItemState         `json:"state"`
+	Error           string                  `json:"error"`
+	GrabError       string                  `json:"grab_error,omitempty"`
+	SearchAttempts  int                     `json:"search_attempts"`
+	NextSearchAt    *time.Time              `json:"next_search_at,omitempty"`
+	LastSearchAt    *time.Time              `json:"last_search_at,omitempty"`
+	History         []model.StateTransition `json:"history"`
+	Candidates      []diagnosticCandidate   `json:"candidates"`
+	chosenReleaseID int64
 }
 
 const (
@@ -38,15 +40,19 @@ const (
 
 func (s *Server) handleRequestDiagnostics(w http.ResponseWriter, r *http.Request, id int64) error {
 	request, err := s.store.Requests().Get(r.Context(), id)
-	if err != nil || !ownsRecord(r, request.ServerID, request.UserID) {
+	if errors.Is(err, store.ErrNotFound) || (err == nil && !ownsRecord(r, request.ServerID, request.UserID)) {
 		return NotFound("request not found")
+	}
+	if err != nil {
+		return err
 	}
 	subjects, err := s.diagnosticSubjects(r.Context(), request)
 	if err != nil {
 		return err
 	}
+	member := principalFrom(r).Role != roleOperator
 	for i := range subjects {
-		if err := s.fillDiagnostics(r.Context(), &subjects[i]); err != nil {
+		if err := s.fillDiagnostics(r.Context(), &subjects[i], member); err != nil {
 			return err
 		}
 	}
@@ -62,49 +68,69 @@ func (s *Server) diagnosticSubjects(ctx context.Context, request model.MediaRequ
 		if err != nil || movie.TMDBID != request.TMDBID {
 			return nil, Conflict("requested subject is missing")
 		}
-		return append(subjects, diagnosticSubject{Type: model.SubjectMovie, ID: movie.ID, Title: movie.Title, State: movie.State, Error: movie.LastError, SearchAttempts: movie.SearchAttempts, NextSearchAt: movie.NextSearchAt}), nil
+		return append(subjects, diagnosticSubject{Type: model.SubjectMovie, ID: movie.ID, Title: movie.Title, State: movie.State, Error: movie.LastError,
+			SearchAttempts: movie.SearchAttempts, NextSearchAt: movie.NextSearchAt, chosenReleaseID: movie.ChosenReleaseID}), nil
 	}
 
 	series, err := s.store.Series().Get(ctx, request.SubjectID)
 	if err != nil || series.TMDBID != request.TMDBID {
 		return nil, Conflict("requested subject is missing")
 	}
-	episodes, err := s.store.Episodes().ListBySeries(ctx, series.ID)
+	episodes, err := s.store.Requests().DiagnosticEpisodes(ctx, request, diagnosticSubjectLimit)
 	if err != nil {
 		return nil, err
 	}
 	for _, episode := range episodes {
-		if !request.IncludesEpisode(episode) || episode.State == model.StateUnmonitored || episode.State == model.StateImported {
-			continue
+		title := fmt.Sprintf("S%02dE%02d", episode.Season, episode.Number)
+		if episode.Title != "" {
+			title += " · " + episode.Title
 		}
-		subjects = append(subjects, diagnosticSubject{Type: model.SubjectEpisode, ID: episode.ID, Title: episode.Title, State: episode.State, Error: episode.LastError, SearchAttempts: episode.SearchAttempts, NextSearchAt: episode.NextSearchAt})
-		if len(subjects) >= diagnosticSubjectLimit {
-			break
-		}
+		subjects = append(subjects, diagnosticSubject{Type: model.SubjectEpisode, ID: episode.ID, Title: title, State: episode.State, Error: episode.LastError,
+			SearchAttempts: episode.SearchAttempts, NextSearchAt: episode.NextSearchAt, chosenReleaseID: episode.ChosenReleaseID})
 	}
 	return subjects, nil
 }
 
 // fillDiagnostics adds recent transitions, the last search time and scored candidates.
-func (s *Server) fillDiagnostics(ctx context.Context, subject *diagnosticSubject) error {
+func (s *Server) fillDiagnostics(ctx context.Context, subject *diagnosticSubject, member bool) error {
 	history, err := s.store.Transitions().History(ctx, subject.Type, subject.ID, 10)
 	if err != nil {
 		return err
 	}
 	subject.History = history
 	for _, transition := range history {
-		if transition.To == model.StateSearching || transition.From == model.StateSearching {
+		if transition.To == model.StateSearching {
 			at := transition.At
 			subject.LastSearchAt = &at
 			break
 		}
 	}
+	if subject.LastSearchAt == nil {
+		subject.LastSearchAt, err = s.store.Transitions().LastSearchAt(ctx, subject.Type, subject.ID)
+		if err != nil {
+			return err
+		}
+	}
+	subject.Candidates = make([]diagnosticCandidate, 0)
+	if member {
+		subject.Error = ""
+		for i := range subject.History {
+			subject.History[i].Reason = ""
+			subject.History[i].Detail = ""
+		}
+		return nil
+	}
+	if subject.chosenReleaseID > 0 {
+		subject.GrabError, err = s.store.Grabs().LastReleaseError(ctx, subject.Type, subject.ID, subject.chosenReleaseID)
+		if err != nil {
+			return err
+		}
+	}
 
-	candidates, err := s.store.Decisions().Candidates(ctx, subject.Type, subject.ID)
+	candidates, err := s.store.Decisions().CandidatesLimit(ctx, subject.Type, subject.ID, diagnosticCandidateLimit)
 	if err != nil {
 		return err
 	}
-	candidates = candidates[:min(diagnosticCandidateLimit, len(candidates))]
 	releaseIDs := make([]int64, len(candidates))
 	for i, candidate := range candidates {
 		releaseIDs[i] = candidate.ReleaseID
@@ -113,13 +139,11 @@ func (s *Server) fillDiagnostics(ctx context.Context, subject *diagnosticSubject
 	if err != nil {
 		return err
 	}
-	subject.Candidates = make([]diagnosticCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		release, found := releases[candidate.ReleaseID]
-		if !found {
-			return fmt.Errorf("release %d: %w", candidate.ReleaseID, store.ErrNotFound)
+		if found {
+			subject.Candidates = append(subject.Candidates, diagnosticCandidate{candidate, release})
 		}
-		subject.Candidates = append(subject.Candidates, diagnosticCandidate{candidate, release})
 	}
 	return nil
 }

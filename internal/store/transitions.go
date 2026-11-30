@@ -283,6 +283,17 @@ func (r *TransitionRepository) History(ctx context.Context, subject model.Subjec
 	return out, rows.Err()
 }
 
+func (r *TransitionRepository) LastSearchAt(ctx context.Context, subject model.SubjectType, id int64) (*time.Time, error) {
+	var at sql.NullString
+	var err = r.s.ro.QueryRowContext(ctx, `SELECT MAX(transitioned_at) FROM state_transitions
+ WHERE subject_type=? AND subject_id=? AND to_state='searching'`, subject, id).Scan(&at)
+
+	if err != nil {
+		return nil, err
+	}
+	return scanNullTime(at)
+}
+
 // pruneBatchSize bounds each PruneBefore delete so the single SQLite writer is
 // never held for long.
 const pruneBatchSize = 2000

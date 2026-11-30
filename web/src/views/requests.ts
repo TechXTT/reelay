@@ -1,10 +1,11 @@
-import { api, esc } from "../api.ts";
+import { api, APIError, esc } from "../api.ts";
 import { discoverUserKey, hooks, isMember, requestsPageSize, session } from "../session.ts";
 import type { DiagnosticsResponse, DiagnosticSubject, ItemList, JellyfinUser, MediaRequest, RequestListResponse, RequestMonitorMode } from "../types.ts";
 import { bindAll, bindRequest, content, date, jsonRequest, openDialog, percent, pick, runControl, showError, showToast, state, userKey, userOptions } from "../ui.ts";
 import { trialLabel } from "./discover.ts";
 
 const retryableStates = ["wanted", "failed", "import_failed", "attention_needed", "searching", "cancelled"];
+let viewGeneration = 0;
 
 function monitorLabel(mode: RequestMonitorMode) {
   if (mode === "latest_season") return "Latest season";
@@ -71,11 +72,13 @@ function requestRow(record: MediaRequest) {
     </article>`;
 }
 
-export async function requestsView(selectedUser = session.discoverUser) {
+export async function requestsView() {
+  const generation = ++viewGeneration;
+  const selectedUser = session.discoverUser;
   const offset = session.requestsOffset;
   const attention = session.attentionOnly;
   const users = (await api<ItemList<JellyfinUser>>("/api/v1/integrations/jellyfin/users")).items ?? [];
-  if (session.current !== "requests") return;
+  if (session.current !== "requests" || generation !== viewGeneration) return;
   if (!users.length) {
     content(`<div class="page-head"><div><h1>Requests</h1><p>Track recommendations through library availability</p></div></div>
       <div class="empty">Install and configure the Reelay Jellyfin plugin to view requests by user.</div>`);
@@ -88,26 +91,28 @@ export async function requestsView(selectedUser = session.discoverUser) {
   const query = `server_id=${encodeURIComponent(user.server_id)}&user_id=${encodeURIComponent(user.user_id)}&offset=${offset}&attention=${attention}`;
   const requestPage = await api<RequestListResponse>(`/api/v1/requests?${query}`);
   const records = requestPage.items;
-  if (session.current !== "requests" || session.discoverUser !== key || session.requestsOffset !== offset || session.attentionOnly !== attention) return;
+  if (session.current !== "requests" || generation !== viewGeneration) return;
   const node = content(`${requestsHead(user, users, key, requestPage.has_more)}
-    <div class="request-list">${records.length ? records.map(requestRow).join("") : `<div class="empty">No requests for ${esc(user.display_name)} yet. Request a recommendation from Discover to track it here.</div>`}</div>`);
-  bindRequestsView(node, key);
+    <div class="request-list">${records.length ? records.map(requestRow).join("") : `<div class="empty">${attention ? "No requests need attention on this page." : `No requests for ${esc(user.display_name)} on this page.`}</div>`}</div>`);
+  bindRequestsView(node);
 }
 
-function bindRequestsView(node: HTMLElement, key: string) {
-  const reload = () => void requestsView(key).catch(showError);
+function bindRequestsView(node: HTMLElement) {
+  const reload = () => void requestsView().catch(showError);
   const userSelect = node.querySelector<HTMLSelectElement>("#requests-user");
   if (userSelect) userSelect.onchange = event => {
     session.requestsOffset = 0;
-    void requestsView((event.currentTarget as HTMLSelectElement).value).catch(showError);
+    session.discoverUser = (event.currentTarget as HTMLSelectElement).value;
+    pick<HTMLElement>(node, ".request-list").innerHTML = `<div class="loading">Loading requests…</div>`;
+    reload();
   };
   const refresh = pick<HTMLButtonElement>(node, "#refresh-requests");
-  refresh.onclick = () => void runControl(refresh, () => requestsView(key));
+  refresh.onclick = () => void runControl(refresh, requestsView);
   bindAll<HTMLButtonElement>(node, ".trial-review", button => button.onclick = () => void hooks.navigate("discover"));
   bindAll<HTMLButtonElement>(node, ".request-action", button => {
     const action = button.dataset.action;
     bindRequest(button, `/api/v1/requests/${button.dataset.id}/actions`, jsonRequest("POST", { action }),
-      action === "cancel" ? "Request withdrawn; shared downloads continue" : action === "retry_import" ? "Import retry scheduled" : "Retry scheduled", () => requestsView(key));
+      action === "cancel" ? "Request withdrawn; shared downloads continue" : action === "retry_import" ? "Import retry scheduled" : "Retry scheduled", requestsView);
   });
   bindAll<HTMLButtonElement>(node, ".request-details", button => button.onclick = () =>
     void requestDiagnostics(Number(button.dataset.id)).catch(showError));
@@ -128,22 +133,63 @@ function bindRequestsView(node: HTMLElement, key: string) {
 
 function diagnosticSubject(subject: DiagnosticSubject) {
   return `<section><h3>${esc(subject.title || `${subject.type} #${subject.id}`)}</h3>${state(subject.state)}${subject.error ? `<p class="preview-error">${esc(subject.error)}</p>` : ""}
-    <p>Search attempts: ${esc(subject.search_attempts ?? 0)} · Last search: ${subject.last_search_at ? esc(date(subject.last_search_at)) : "Not in recent history"}${subject.next_search_at ? ` · Next retry: ${esc(date(subject.next_search_at))}` : ""}</p>
-    <ol>${(subject.history ?? []).map(transition => `<li>${date(transition.at)}: ${esc(transition.reason)} ${esc(transition.detail || "")}</li>`).join("")}</ol>
-    <div class="diagnostic-candidates">${subject.candidates.map(candidate => `<article><strong>${esc(candidate.release.raw_title)}</strong><p>${candidate.evaluation.accepted ? `Accepted · score ${candidate.evaluation.score}` : "Rejected"}: ${esc(candidate.evaluation.reason)}</p>${candidate.evaluation.accepted && !isMember() ? `<button class="command compact candidate-grab" data-subject="${subject.id}" data-type="${subject.type}" data-release="${candidate.release.id}">Select release</button>` : ""}</article>`).join("") || "No candidates persisted yet."}</div></section>`;
+    ${subject.grab_error ? `<p class="preview-error">Last recorded download or import error: ${esc(subject.grab_error)}</p>` : ""}
+    <p>Search attempts: ${esc(subject.search_attempts)} · Last search: ${subject.last_search_at ? esc(date(subject.last_search_at)) : "No saved search time"}${subject.next_search_at ? ` · Next retry: ${esc(date(subject.next_search_at))}` : ""}</p>
+    <ol>${(subject.history ?? []).map(transition => `<li>${esc(date(transition.at))} · ${esc(transition.from_state ? `${transition.from_state} → ` : "")}${esc(transition.to_state)}${transition.reason ? ` · ${esc(transition.reason)}` : ""}${transition.detail ? ` · ${esc(transition.detail)}` : ""}</li>`).join("")}</ol>
+    ${isMember() ? "" : `<div class="diagnostic-candidates">${subject.candidates.map(candidate => `<article><strong>${esc(candidate.release.raw_title)}</strong><p>${candidate.evaluation.accepted ? `Accepted · score ${candidate.evaluation.score}` : "Rejected"}: ${esc(candidate.evaluation.reason)}</p>${candidate.evaluation.accepted ? `<button class="command compact candidate-grab" data-subject="${subject.id}" data-type="${subject.type}" data-release="${candidate.release.id}">Select release</button>` : ""}</article>`).join("") || "No saved candidate evaluations."}</div>`}</section>`;
 }
 
 async function requestDiagnostics(id: number) {
-  const payload = await api<DiagnosticsResponse>(`/api/v1/requests/${id}/diagnostics`);
-  const dialog = openDialog(`<header class="preview-header"><h2>Request diagnostics</h2><button class="command diagnostics-close" autofocus>Close</button></header><p>Latest persisted history and evaluations. Up to 50 subjects and 100 candidates per subject.</p>
-    ${payload.subjects.map(diagnosticSubject).join("") || `<p>No active episode diagnostics are available.</p>`}`, ".diagnostics-close");
-  bindAll<HTMLButtonElement>(dialog, ".candidate-grab", button => button.onclick = () => void runControl(button, async () => {
-    await api(`/api/v1/requests/${id}/grab`, jsonRequest("POST", {
-      subject_type: button.dataset.type, subject_id: Number(button.dataset.subject), release_id: Number(button.dataset.release)
-    }));
-    dialog.close();
-    showToast("Release selected");
-    await requestsView();
-  }));
+  const dialog = openDialog(`<header class="preview-header"><h2 id="request-diagnostics-title">Request diagnostics</h2><button class="command diagnostics-close" autofocus>Close</button></header>
+    <button class="command diagnostics-refresh">Refresh details</button><p class="diagnostics-status" role="status"></p><div class="diagnostics-content"></div>`, ".diagnostics-close");
+  dialog.setAttribute("aria-labelledby", "request-diagnostics-title");
+  const controller = new AbortController();
+  dialog.addEventListener("close", () => controller.abort(), { once: true });
+  const refresh = pick<HTMLButtonElement>(dialog, ".diagnostics-refresh");
+  const status = pick<HTMLParagraphElement>(dialog, ".diagnostics-status");
+  const details = pick<HTMLDivElement>(dialog, ".diagnostics-content");
+  let selectingRelease = false;
+  const load = async () => {
+    refresh.disabled = true;
+    status.classList.remove("preview-error");
+    status.textContent = "Loading saved diagnostics…";
+    details.replaceChildren();
+    try {
+      const payload = await api<DiagnosticsResponse>(`/api/v1/requests/${id}/diagnostics`, { signal: controller.signal });
+      if (!dialog.open) return;
+      status.textContent = `Up to ${payload.subject_limit} items${isMember() ? "" : ` and ${payload.candidate_limit} candidates per item`}.`;
+      details.innerHTML = payload.subjects.map(diagnosticSubject).join("") || "<p>No active episode diagnostics are available.</p>";
+      bindAll<HTMLButtonElement>(details, ".candidate-grab", button => button.onclick = () => void runControl(button, async () => {
+        if (selectingRelease) return;
+        selectingRelease = true;
+        refresh.disabled = true;
+        try {
+          await api(`/api/v1/requests/${id}/grab`, jsonRequest("POST", {
+            subject_type: button.dataset.type, subject_id: Number(button.dataset.subject), release_id: Number(button.dataset.release)
+          }));
+          if (!dialog.open) return;
+          dialog.close();
+          showToast("Release selected");
+          await requestsView();
+        } finally {
+          selectingRelease = false;
+          refresh.disabled = false;
+        }
+      }));
+    } catch (error) {
+      if (!dialog.open) return;
+      if (error instanceof APIError && error.status === 401) {
+        dialog.close();
+        showError(error);
+        return;
+      }
+      status.classList.add("preview-error");
+      status.textContent = error instanceof Error ? error.message : String(error);
+    } finally {
+      refresh.disabled = false;
+    }
+  };
+  refresh.onclick = () => void load();
   dialog.showModal();
+  await load();
 }

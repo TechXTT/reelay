@@ -225,7 +225,7 @@ func (e *Engine) incidentCauseConfigured(cause incidentCause) bool {
 		if strings.HasPrefix(cause.key, DownloadFilesKeyPrefix) {
 			return cause.key == e.downloadFilesKey(model.SubjectMovie) || cause.key == e.downloadFilesKey(model.SubjectEpisode)
 		}
-		if cause.key == e.cfg.Library.MovieRoot || cause.key == e.cfg.Library.TVRoot {
+		if cause.key == e.cfg.Library.MovieRoot || cause.key == e.cfg.Library.TVRoot || cause.key == e.cfg.Library.NFSRoot {
 			return true
 		}
 		// A free-space check measures the local download path or, while it

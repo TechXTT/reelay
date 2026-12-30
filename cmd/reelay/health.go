@@ -78,9 +78,9 @@ func registerHardlinkProbes(srv *api.Server, cfg *config.Config, log *slog.Logge
 	}
 }
 
-// registerIndexerHealth surfaces each indexer's circuit breaker on the health
-// endpoint. An unhealthy indexer is degraded, not down: the rest of the service
-// keeps working and the other indexers keep being searched.
+// registerIndexerHealth surfaces each indexer's availability and circuit
+// breaker. An unhealthy indexer degrades service while other indexers keep
+// being searched.
 func registerIndexerHealth(srv *api.Server, indexers []indexer.Indexer) {
 	for _, ix := range indexers {
 		srv.Register(api.FuncChecker{
@@ -88,11 +88,7 @@ func registerIndexerHealth(srv *api.Server, indexers []indexer.Indexer) {
 			Kind:     "indexer",
 			Critical: false,
 			Fn: func(ctx context.Context) api.CheckResult {
-				res := api.CheckResult{Status: api.StatusOK}
-				if err := ix.Healthy(ctx); err != nil {
-					res.Status = api.StatusDegraded
-					res.Detail = err.Error()
-				}
+				res := api.CheckIndexer(ctx, ix)
 				// Statser is optional: the interface does not require it, but
 				// an implementation that offers counters should have them
 				// shown, because the no-results ratio is how throttling

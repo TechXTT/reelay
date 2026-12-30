@@ -22,6 +22,7 @@ type recoveryDownloader struct {
 	removeErr   error
 	removeCalls int
 	deleteData  bool
+	pauseCalls  []bool
 }
 
 func (d *recoveryDownloader) Add(context.Context, downloader.AddRequest) (string, error) {
@@ -38,8 +39,11 @@ func (d *recoveryDownloader) Remove(_ context.Context, _ string, deleteData bool
 	return d.removeErr
 }
 
-func (*recoveryDownloader) SetPaused(context.Context, []string, bool) error { return nil }
-func (*recoveryDownloader) Healthy(context.Context) error                   { return nil }
+func (d *recoveryDownloader) SetPaused(_ context.Context, _ []string, paused bool) error {
+	d.pauseCalls = append(d.pauseCalls, paused)
+	return nil
+}
+func (*recoveryDownloader) Healthy(context.Context) error { return nil }
 
 type recoveryFixture struct {
 	ctx    context.Context
@@ -119,6 +123,63 @@ func TestStatusRecoveryStallsAtIntermediateProgress(t *testing.T) {
 	}
 	if f.client.removeCalls != 1 || !f.client.deleteData {
 		t.Fatalf("Remove calls=%d deleteData=%t; want one owned-data cleanup", f.client.removeCalls, f.client.deleteData)
+	}
+}
+
+func TestNFSOutageAndReserveHoldImportUntilRecovery(t *testing.T) {
+	f := newRecoveryFixture(t, model.GrabCompleted, model.StateDownloading, 1)
+	f.engine.cfg.Library.NFSRoot = "/media"
+	f.engine.cfg.Downloader.MinFreeSpaceMB = 1024
+	free, probeErr := uint64(0), errors.New("NAS disconnected")
+	f.engine.mediaCheck = func(context.Context) (uint64, error) { return free, probeErr }
+
+	for _, problem := range []string{"NAS disconnected", "reserve"} {
+		if err := f.engine.StatusOnce(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		grab, err := f.store.Grabs().Get(f.ctx, f.grab.ID)
+		if err != nil || grab.State != model.GrabCompleted || !strings.Contains(grab.LastError, problem) {
+			t.Fatalf("held grab: %+v, %v", grab, err)
+		}
+		probeErr = nil
+		f.clock.Advance(3 * time.Hour)
+	}
+	free = 2 << 30
+	if err := f.engine.StatusOnce(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	grab, err := f.store.Grabs().Get(f.ctx, f.grab.ID)
+	if err != nil || grab.State != model.GrabImported || f.client.removeCalls != 0 {
+		t.Fatalf("recovered grab: %+v, removals %d, %v", grab, f.client.removeCalls, err)
+	}
+}
+
+func TestNFSLowSpacePausesAndResumesOnlyPreviouslyRunningTransfer(t *testing.T) {
+	for _, initial := range []string{downloader.StateDownloading, downloader.StatePaused} {
+		t.Run(initial, func(t *testing.T) {
+			f := newRecoveryFixture(t, model.GrabDownloading, model.StateDownloading, 0.4)
+			f.engine.cfg.Library.NFSRoot = "/media"
+			f.engine.cfg.Downloader.MinFreeSpaceMB = 1024
+			var free uint64
+
+			f.engine.mediaCheck = func(context.Context) (uint64, error) { return free, nil }
+			f.client.statuses = []downloader.TorrentStatus{{Hash: f.grab.TorrentHash, State: initial, Progress: 0.4}}
+			if err := f.engine.StatusOnce(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.client.statuses[0].State = downloader.StatePaused
+			free = 2 << 30
+			if err := f.engine.StatusOnce(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			calls := f.client.pauseCalls
+			if initial == downloader.StatePaused && len(calls) != 0 {
+				t.Fatalf("operator pause was changed: %v", calls)
+			}
+			if initial == downloader.StateDownloading && (len(calls) != 2 || !calls[0] || calls[1]) {
+				t.Fatalf("want one pause and one resume, got %v", calls)
+			}
+		})
 	}
 }
 

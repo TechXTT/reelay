@@ -18,6 +18,7 @@ import (
 	"github.com/TechXTT/reelay/internal/config"
 	"github.com/TechXTT/reelay/internal/downloader"
 	"github.com/TechXTT/reelay/internal/engine"
+	"github.com/TechXTT/reelay/internal/fsprobe"
 	"github.com/TechXTT/reelay/internal/importer"
 	"github.com/TechXTT/reelay/internal/indexer"
 	"github.com/TechXTT/reelay/internal/metadata"
@@ -31,6 +32,7 @@ type cliFlags struct {
 	dev          bool
 	showVersion  bool
 	checkOnly    bool
+	checkStorage bool
 	backupPath   string
 	restorePath  string
 	searchTerm   string
@@ -73,6 +75,25 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if flags.checkStorage {
+		if cfg.Library.NFSRoot == "" {
+			return errors.New("--check-storage requires library.nfs_root")
+		}
+		free, err := cfg.NFSProbe().Check(ctx)
+		if err != nil {
+			return err
+		}
+		if free>>20 < uint64(cfg.Downloader.MinFreeSpaceMB) {
+			return fmt.Errorf("%s has %d MiB free, below the %d MiB reserve", cfg.Library.NFSRoot, free>>20, cfg.Downloader.MinFreeSpaceMB)
+		}
+		log.Info("NFS storage preflight passed", "mount", cfg.Library.NFSRoot, "free_mib", free>>20)
+		return nil
+	}
+	if cfg.Library.NFSRoot != "" && flags.searchTerm == "" && flags.grabMagnet == "" {
+		if err := fsprobe.CheckLocalDatabase(cfg.Database.Path); err != nil {
+			return err
+		}
+	}
 	if handled, err := runStorelessMode(ctx, cfg, log, flags); handled {
 		return err
 	}
@@ -115,6 +136,7 @@ func parseFlags() cliFlags {
 	flag.BoolVar(&f.dev, "dev", false, "human-readable text logs at debug level")
 	flag.BoolVar(&f.showVersion, "version", false, "print version and exit")
 	flag.BoolVar(&f.checkOnly, "check", false, "validate the config and the schema, then exit")
+	flag.BoolVar(&f.checkStorage, "check-storage", false, "verify the NFS mount, hardlinks and free space without opening SQLite")
 	flag.StringVar(&f.backupPath, "backup", "", "write a consistent SQLite backup to a new file, then exit")
 	flag.StringVar(&f.restorePath, "restore", "", "restore a backup into the configured database path, which must not exist; stop the service first")
 	flag.StringVar(&f.searchTerm, "search", "", "run a one-shot live indexer search, print the parsed and scored results, and exit")
@@ -271,12 +293,28 @@ func serve(ctx context.Context, cfg *config.Config, log *slog.Logger, st *store.
 	srv := api.New(api.Options{Config: cfg, Store: st, Logger: log, Clock: clock.Real{},
 		Engine: eng, Movies: tmdb, Series: tvmaze, Indexers: cl.indexers, Downloader: cl.downloader,
 		Recommendations: recommendations, ExternalSeries: tvmaze, Discovery: tmdb})
-	registerHardlinkProbes(srv, cfg, log)
+	if cfg.Library.NFSRoot == "" {
+		registerHardlinkProbes(srv, cfg, log)
+	} else {
+		srv.Register(api.FuncChecker{Name: "storage:nfs", Kind: "filesystem", Critical: true,
+			Fn: func(ctx context.Context) api.CheckResult {
+				free, err := eng.MediaStorage(ctx)
+				if err != nil {
+					return api.CheckResult{Status: api.StatusDown, Detail: err.Error()}
+				}
+				return api.CheckResult{Status: api.StatusOK, Extra: map[string]any{"available_bytes": free, "mount": cfg.Library.NFSRoot}}
+			}})
+	}
 	registerIndexerHealth(srv, cl.indexers)
 	registerDownloaderHealth(srv, cl.downloader, cfg)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	for _, ix := range cl.indexers {
+		if monitor, ok := ix.(interface{ MonitorAvailability(context.Context) }); ok {
+			go monitor.MonitorAvailability(runCtx)
+		}
+	}
 	engineDone := make(chan error, 1)
 	go func() { engineDone <- eng.Run(runCtx) }()
 

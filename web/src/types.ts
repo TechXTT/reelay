@@ -326,6 +326,7 @@ export interface SettingsIndexer {
   name: string;
   base_url: string;
   enabled: boolean;
+  fallback?: boolean;
 }
 
 export interface SettingsResponse {

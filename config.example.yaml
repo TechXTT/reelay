@@ -1,9 +1,9 @@
 # ============================================================================
 # Reelay — example configuration
 #
-# Copy to config.yaml and edit. Reelay validates this file exhaustively at
-# startup and exits non-zero naming every offending key. There are no silent
-# defaults for paths or credentials.
+# Copy to config.yaml for the Proxmox Compose deployment. See
+# PROXMOX_DEPLOYMENT.md. For a native install, set the bind address, database,
+# downloader URL and media paths for that host.
 #
 # ENV OVERRIDES
 #   Any scalar key can be overridden by REELAY_<PATH>, uppercased, with dots
@@ -40,12 +40,12 @@ server:
 database:
   # MUST live on a local filesystem. SQLite WAL is not safe over SMB or NFS;
   # Reelay warns loudly if this path looks like a network location.
-  path: "./data/reelay.db"
+  path: "/data/reelay.db"
   # Scheduled snapshots (SQLite VACUUM INTO). 0 disables; otherwise at least 1h.
   backup_interval: 24h
   # Folder for reelay-YYYYMMDD-HHMMSSZ.db files. Required when enabled; must
   # differ from the database folder. Local disk or a NAS share both work.
-  backup_dir: "./data/backups"
+  backup_dir: "/data/backups"
   # Newest backups to keep; older ones in backup_dir are deleted. At least 1.
   backup_keep: 7
 
@@ -55,10 +55,9 @@ logging:
 
 runtime:
   # SQLite page cache per connection, in KiB. 2048 = 2 MiB.
-  # Drop to 512 for the 256 MB NAS (topology B).
   sqlite_cache_kb: 2048
 
-  # Max concurrent indexer searches. 1 on the NAS, 4 on a desktop.
+  # Maximum concurrent indexer searches.
   search_concurrency: 4
 
   # SSE fan-out cap. Each client holds a goroutine and a buffered channel.
@@ -71,56 +70,31 @@ runtime:
 # ----------------------------------------------------------------------------
 # Indexers. Each entry is polled independently and circuit-broken independently.
 # ----------------------------------------------------------------------------
-# For Prowlarr, replace this entry's type with torznab and base_url with the
-# indexer's endpoint, for example http://127.0.0.1:9696/1/api. Add
-# api_key_env: REELAY_PROWLARR_API_KEY and set that variable in Reelay's process.
-# api_key also accepts a literal key; keep credentials out of version control.
-# localhost refers to the Reelay host; use the PC's LAN address from a NAS.
+# Enable after adding an authorized source in Prowlarr. Use its actual indexer
+# ID in the endpoint. For external Torznab, use a reachable URL and a per-source
+# api_key_env variable set in the ignored environment file.
 indexers:
-  - name: tpb
-    type: piratebay # piratebay or torznab
-    enabled: true
-
-    # Mirrors change. This is config, never a compiled-in constant.
-    base_url: "https://apibay.org"
-
-    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-    # Outbound request budget. 0.1/s + burst 1 == one request every ten seconds.
-    #
-    # This is deliberately slow, and measured rather than guessed. The API
-    # throttles by returning its "No results returned" row — the same response
-    # it uses for a genuine miss — and novel queries three or four seconds
-    # apart start coming back that way. A 45-second pause clears it. Repeated
-    # identical queries are served from cache and never trip it, which makes
-    # the throttling easy to miss when testing by hand.
-    #
-    # Raising this does not get you more results; it gets you fewer, silently.
-    rate_limit_per_second: 0.1
+  - name: prowlarr
+    type: torznab
+    enabled: false
+    fallback: false
+    base_url: "http://prowlarr:9696/1/api"
+    api_key_env: REELAY_PROWLARR_API_KEY
+    user_agent: "Reelay"
+    rate_limit_per_second: 1
     rate_limit_burst: 1
-
-    request_timeout: 15s
-    max_retries: 3 # 5xx and network errors only; a 4xx is never retried
-
-    # Circuit breaker: N consecutive failures -> unhealthy for this long.
+    request_timeout: 30s
+    max_retries: 0
     failure_threshold: 5
     breaker_cooldown: 15m
-
-    # Appended as &tr= parameters to every magnet built from an info_hash.
-    trackers:
-      - "udp://tracker.opentrackr.org:1337/announce"
-      - "udp://open.demonii.com:1337/announce"
-      - "udp://open.stealth.si:80/announce"
-      - "udp://tracker.torrent.eu.org:451/announce"
-      - "udp://exodus.desync.com:6969/announce"
-      - "udp://tracker.dler.org:6969/announce"
+    trackers: []
 
 # ----------------------------------------------------------------------------
 # Download client.
 # ----------------------------------------------------------------------------
 downloader:
   type: qbittorrent # qbittorrent (transmission is the planned second impl)
-  url: "http://127.0.0.1:8080"
+  url: "http://qbittorrent:8080"
   username: "admin"
   password: "" # prefer REELAY_DOWNLOADER_PASSWORD over storing it here
 
@@ -130,22 +104,20 @@ downloader:
   category_tv: "reelay-tv"
   category_movies: "reelay-movies"
 
-  # Where the client should save. These are paths as the CLIENT sees them.
-  #
-  # HARDLINK RULE: each save path must sit on the same filesystem as the
-  # library root it feeds. On a NAS that means *inside the same share* — you
-  # cannot hardlink from //nas/Downloads into //nas/Series, even when both live
-  # on one physical volume, because SMB expresses a link relative to the share.
-  # Dot-prefix the folder and put a `.ignore` file in it so Jellyfin/Plex skip
-  # it while scanning the surrounding library.
-  save_path_tv: "//nas/Series/.reelay-downloads"
-  save_path_movies: "//nas/Movies/.reelay-downloads"
+  # Keep both save paths and both library roots in the same NFS mount.
+  save_path_tv: "/media/downloads/tv"
+  save_path_movies: "/media/downloads/movies"
+
+  # Hold automation while validating a migrated queue. Compose's .env example
+  # sets this true. qBittorrent's own queue can be stopped through its Web UI.
+  automation_disabled: false
 
   add_paused: false
 
   # Free space (MiB) to keep on the library and download volumes. A release is
   # not grabbed when adding it would leave less than this; the item is held and
-  # searched again on the next search interval. 0 only requires the release to fit.
+  # searched again on the next search interval. In NFS mode imports also wait
+  # below this reserve. 0 only requires the release to fit.
   min_free_space_mb: 2048
 
   # Most downloads that may replace an already imported file at once
@@ -188,15 +160,14 @@ metadata:
 # the download source.
 # ----------------------------------------------------------------------------
 library:
-  # UNC paths: write them with FORWARD slashes, or single-quote them.
-  # In double-quoted YAML a backslash is an escape character, so
-  # "\\nas\Series" is a parse error waiting to happen.
-  tv_root: "//nas/Series"
-  movie_root: "//nas/Movies"
+  # Compose sets /media. For a native Linux NFS deployment, set this to the
+  # exact mountpoint. Leave empty for standalone local or legacy deployments.
+  nfs_root: ""
+  tv_root: "/media/library/tv"
+  movie_root: "/media/library/movies"
 
   # Hardlink so the client can keep seeding without a second copy on disk.
-  # Verified at startup per root (see /api/v1/health -> components).
-  # On failure Reelay falls back to copy+verify. It only moves if you say so.
+  # NFS mode requires hardlinks and holds imports if they are unavailable.
   hardlink: true
   allow_move: false
 

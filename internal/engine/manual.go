@@ -12,6 +12,9 @@ import (
 )
 
 func (e *Engine) ForceSearch(ctx context.Context, subject model.SubjectType, id int64) error {
+	if e.cfg.Downloader.AutomationDisabled {
+		return ErrAutomationDisabled
+	}
 	if err := e.store.Transitions().RequestSearchNow(ctx, subject, id, "manual search requested"); err != nil {
 		return err
 	}
@@ -33,6 +36,9 @@ type grabIntent struct{ owner, reason, detail string }
 // series rule, pack locks, the free-space check and the global pause behaviour.
 func (e *Engine) grabStoredRelease(ctx context.Context, subject model.SubjectType, id, releaseID int64,
 	intent grabIntent) (model.Grab, error) {
+	if e.cfg.Downloader.AutomationDisabled {
+		return model.Grab{}, ErrAutomationDisabled
+	}
 	release, err := e.store.Releases().Get(ctx, releaseID)
 	if err != nil {
 		return model.Grab{}, err
@@ -89,19 +95,21 @@ func (e *Engine) grabStoredRelease(ctx context.Context, subject model.SubjectTyp
 	if subject == model.SubjectMovie {
 		category, savePath = e.cfg.Downloader.CategoryMovies, e.cfg.Downloader.SavePathMovies
 	}
-	if lowDisk := e.checkSpace(release.SizeBytes, savePath, e.libraryRoot(subject)); lowDisk != nil {
+	request, err := e.addRequestFor(ctx, release.Indexer, release.Magnet, release.DownloadURL)
+	if err != nil {
+		e.metrics.grabAddFailures.Inc()
+		_, _ = e.store.Transitions().SearchRetryLocked(ctx, lock, e.clock.Now().Add(15*time.Minute),
+			intent.owner+" grab failed", err.Error(), false)
+		return model.Grab{}, err
+	}
+	if lowDisk := e.checkSpace(ctx, release.SizeBytes, savePath, e.libraryRoot(subject)); lowDisk != nil {
 		if err := e.holdForSpace(ctx, lock, subject, id, lowDisk); err != nil {
 			return model.Grab{}, err
 		}
 		return model.Grab{}, lowDisk
 	}
-	var hash string
-
-	request, err := e.addRequestFor(ctx, release.Indexer, release.Magnet, release.DownloadURL)
-	if err == nil {
-		request.Category, request.SavePath, request.Paused = category, savePath, e.cfg.Downloader.AddPaused
-		hash, err = e.addDownload(ctx, request)
-	}
+	request.Category, request.SavePath, request.Paused = category, savePath, e.cfg.Downloader.AddPaused
+	hash, err := e.addDownload(ctx, request)
 	if err != nil {
 		e.metrics.grabAddFailures.Inc()
 		_, _ = e.store.Transitions().SearchRetryLocked(ctx, lock, e.clock.Now().Add(15*time.Minute),

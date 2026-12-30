@@ -21,6 +21,18 @@ import (
 // we computed ourselves, poll, detect completion or stall — without the engine,
 // the database or the UI in the way.
 func runGrab(ctx context.Context, cfg *config.Config, log *slog.Logger, magnet, category string) error {
+	if cfg.Downloader.AutomationDisabled {
+		return errors.New("download and import automation is disabled in configuration")
+	}
+	if cfg.Library.NFSRoot != "" {
+		free, err := cfg.NFSProbe().Check(ctx)
+		if err != nil {
+			return err
+		}
+		if free>>20 < uint64(cfg.Downloader.MinFreeSpaceMB) {
+			return fmt.Errorf("NFS storage is below the %d MiB reserve", cfg.Downloader.MinFreeSpaceMB)
+		}
+	}
 	if category == "" {
 		category = cfg.Downloader.CategoryTV
 	}

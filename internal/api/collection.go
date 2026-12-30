@@ -12,14 +12,17 @@ import (
 	"time"
 
 	"github.com/TechXTT/reelay/internal/downloader"
+	"github.com/TechXTT/reelay/internal/engine"
+	"github.com/TechXTT/reelay/internal/fsprobe"
 	"github.com/TechXTT/reelay/internal/model"
 	"github.com/TechXTT/reelay/internal/store"
 )
 
 type collectionTarget struct {
-	root  string
-	paths []string
-	grabs []model.Grab
+	root        string
+	libraryRoot string
+	paths       []string
+	grabs       []model.Grab
 }
 
 type collectionDeleteFunc func(context.Context, int64, bool, bool) error
@@ -72,7 +75,7 @@ func (s *Server) deleteMovieCollection(ctx context.Context, id int64, deleteFile
 	if err != nil {
 		return err
 	}
-	target := collectionTarget{root: movie.RootFolder, grabs: grabs}
+	target := collectionTarget{root: movie.RootFolder, libraryRoot: s.cfg.Library.MovieRoot, grabs: grabs}
 	if movie.ImportedPath != "" {
 		target.paths = append(target.paths, movie.ImportedPath)
 	}
@@ -105,7 +108,7 @@ func (s *Server) deleteSeriesCollection(ctx context.Context, id int64, deleteFil
 	if err != nil {
 		return err
 	}
-	target := collectionTarget{root: series.RootFolder}
+	target := collectionTarget{root: series.RootFolder, libraryRoot: s.cfg.Library.TVRoot}
 	for _, episode := range episodes {
 		if episode.ImportedPath != "" {
 			target.paths = append(target.paths, episode.ImportedPath)
@@ -145,6 +148,19 @@ func (s *Server) lockEpisodes(ctx context.Context, episodes []model.Episode) (fu
 // download data and library files. Nothing is touched until the active-download
 // and path-containment checks have passed.
 func (s *Server) prepareCollectionDelete(ctx context.Context, target collectionTarget, deleteFiles, deleteDownloads bool) error {
+	if s.cfg.Library.NFSRoot != "" && (deleteFiles || deleteDownloads) {
+		if s.engine == nil {
+			return Unavailable("NFS storage check is unavailable")
+		}
+		// Releasing space is useful below the reserve. Refuse when the
+		// mount or its permissions cannot be verified.
+		if _, err := s.engine.MediaStorage(ctx); err != nil {
+			var lowDisk *engine.LowDiskError
+			if !errors.As(err, &lowDisk) {
+				return Unavailable("NFS storage check failed").WithCause(err)
+			}
+		}
+	}
 	for _, grab := range target.grabs {
 		if grab.State.Active() && !deleteDownloads {
 			return Conflict("collection has an active download; select download-data deletion to cancel it")
@@ -153,11 +169,19 @@ func (s *Server) prepareCollectionDelete(ctx context.Context, target collectionT
 
 	var paths []string
 	if deleteFiles {
+		if s.cfg.Library.NFSRoot != "" && target.root != target.libraryRoot && !fsprobe.Within(target.libraryRoot, target.root) {
+			return Conflict("refusing to delete files outside the configured NFS library")
+		}
 		paths = make([]string, 0, len(target.paths))
 		for _, path := range target.paths {
 			clean, err := managedPath(target.root, path)
 			if err != nil {
 				return Conflict("refusing to delete a library path outside its configured root").WithCause(err)
+			}
+			if s.cfg.Library.NFSRoot != "" {
+				if err := fsprobe.NoSymlinks(s.cfg.Library.NFSRoot, clean); err != nil {
+					return Conflict("refusing to delete an unsafe NFS library path").WithCause(err)
+				}
 			}
 			paths = append(paths, clean)
 		}

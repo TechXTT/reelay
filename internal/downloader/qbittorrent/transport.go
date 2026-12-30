@@ -23,7 +23,7 @@ type request struct {
 	body        string
 	contentType string
 
-	// okStatus overrides the default of "200 only".
+	// okStatus overrides the default of 200 or, for mutations, 204.
 	okStatus []int
 
 	// noRetryAuth stops the login path from recursing into itself.
@@ -63,7 +63,7 @@ func (c *Client) do(ctx context.Context, req request) ([]byte, error) {
 		}
 	}
 
-	if !statusOK(status, req.okStatus) {
+	if !statusOK(status, req) {
 		return nil, c.statusError(req, status, body)
 	}
 	return body, nil
@@ -75,7 +75,7 @@ func (c *Client) statusError(req request, status int, body []byte) error {
 		snippet = snippet[:200] + "..."
 	}
 	switch status {
-	case http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("qbittorrent: %s %s: %w (check downloader.username and downloader.password)",
 			req.method, req.path, downloader.ErrAuth)
 	case http.StatusNotFound:
@@ -86,11 +86,11 @@ func (c *Client) statusError(req request, status int, body []byte) error {
 	}
 }
 
-func statusOK(status int, allowed []int) bool {
-	if len(allowed) == 0 {
-		return status == http.StatusOK
+func statusOK(status int, req request) bool {
+	if len(req.okStatus) == 0 {
+		return status == http.StatusOK || (req.method == http.MethodPost && status == http.StatusNoContent)
 	}
-	return slices.Contains(allowed, status)
+	return slices.Contains(req.okStatus, status)
 }
 
 func (c *Client) roundTrip(ctx context.Context, req request) ([]byte, int, error) {
@@ -189,10 +189,8 @@ func (c *Client) loginLocked(ctx context.Context) error {
 
 	answer := strings.TrimSpace(string(body))
 	switch {
-	case status == http.StatusOK && strings.EqualFold(answer, "Ok."):
-		c.loggedIn = true
-		c.sessionGeneration++
-	case status == http.StatusOK && strings.EqualFold(answer, "Fails."):
+	case status == http.StatusNoContent || (status == http.StatusOK && strings.EqualFold(answer, "Ok.")):
+	case status == http.StatusUnauthorized || (status == http.StatusOK && strings.EqualFold(answer, "Fails.")):
 		// A 200 carrying "Fails." is how qBittorrent reports bad credentials.
 		return fmt.Errorf("qbittorrent: %w (the client answered %q; check downloader.username and downloader.password)",
 			downloader.ErrAuth, answer)
@@ -208,14 +206,22 @@ func (c *Client) loginLocked(ctx context.Context) error {
 	}
 
 	// The Web API version tells us which field names this server expects.
-	if v, _, err := c.roundTrip(ctx, request{
+	v, versionStatus, versionErr := c.roundTrip(ctx, request{
 		method:      http.MethodGet,
 		path:        "/api/v2/app/webapiVersion",
 		noRetryAuth: true,
-	}); err == nil {
+	})
+	if versionErr == nil && versionStatus == http.StatusOK && len(v) > 0 {
 		c.apiVersion = strings.TrimSpace(string(v))
+	} else if status == http.StatusNoContent {
+		if versionErr != nil {
+			return versionErr
+		}
+		return fmt.Errorf("qbittorrent: login returned 204 but the session could not be verified (Web API status %d)", versionStatus)
 	}
 
+	c.loggedIn = true
+	c.sessionGeneration++
 	c.log.Debug("authenticated", "user", c.username, "web_api", c.apiVersion)
 	return nil
 }

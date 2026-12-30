@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/TechXTT/reelay/internal/fsprobe"
 	"github.com/TechXTT/reelay/internal/model"
 )
 
@@ -23,7 +24,7 @@ func (s *Service) carrySubtitles(source, dest, root string) error {
 	destBase := strings.TrimSuffix(filepath.Base(dest), filepath.Ext(dest))
 	allowed := stringSet(s.cfg.Library.SubtitleExtensions)
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(entry.Name()))
@@ -35,6 +36,11 @@ func (s *Service) carrySubtitles(source, dest, root string) error {
 		target := filepath.Join(filepath.Dir(dest), destBase+suffix+ext)
 		if err := ensureInside(root, target); err != nil {
 			return err
+		}
+		if s.cfg.Library.NFSRoot != "" {
+			if err := fsprobe.NoSymlinks(root, target); err != nil {
+				return err
+			}
 		}
 		if _, err := os.Stat(target); err == nil {
 			continue

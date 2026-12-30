@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TechXTT/reelay/internal/fsprobe"
 	"github.com/TechXTT/reelay/internal/model"
 )
 
@@ -263,7 +264,7 @@ func (c *Config) validateDatabase(ck *checker) {
 		ck.warn("database.path (%s) looks like a network location; SQLite WAL is not safe over SMB/NFS. Keep the database on local disk.", c.Database.Path)
 	}
 	dir := filepath.Dir(c.Database.Path)
-	if dir != "" && dir != "." {
+	if c.Library.NFSRoot == "" && dir != "" && dir != "." {
 		if st, err := os.Stat(dir); err == nil && !st.IsDir() {
 			ck.bad("database.path", "parent %q exists but is not a directory", dir)
 		}
@@ -420,8 +421,36 @@ func (c *Config) validateMetadata(ck *checker) {
 
 func (c *Config) validateLibrary(ck *checker) {
 	l := c.Library
-	checkRoot(ck, "library.tv_root", l.TVRoot)
-	checkRoot(ck, "library.movie_root", l.MovieRoot)
+	if l.NFSRoot == "" {
+		checkRoot(ck, "library.tv_root", l.TVRoot)
+		checkRoot(ck, "library.movie_root", l.MovieRoot)
+	} else {
+		if runtime.GOOS != "linux" || !filepath.IsAbs(l.NFSRoot) || filepath.Clean(l.NFSRoot) != l.NFSRoot || l.NFSRoot == "/" {
+			ck.bad("library.nfs_root", "requires Linux and an absolute NFS mount path other than /")
+		}
+		if !l.Hardlink || l.AllowMove {
+			ck.bad("library", "NFS storage requires hardlink: true and allow_move: false")
+		}
+		if len(c.Downloader.PathMappings) != 0 {
+			ck.bad("downloader.path_mappings", "NFS storage requires identical paths in Reelay and qBittorrent")
+		}
+		paths := []struct{ key, path string }{
+			{"library.tv_root", l.TVRoot},
+			{"library.movie_root", l.MovieRoot},
+			{"downloader.save_path_tv", c.Downloader.SavePathTV},
+			{"downloader.save_path_movies", c.Downloader.SavePathMovies},
+		}
+		for i, entry := range paths {
+			if !fsprobe.Within(l.NFSRoot, entry.path) {
+				ck.bad(entry.key, "must be a clean absolute path inside library.nfs_root")
+			}
+			for _, other := range paths[:i] {
+				if entry.path == other.path || fsprobe.Within(entry.path, other.path) || fsprobe.Within(other.path, entry.path) {
+					ck.bad(entry.key, "must be separate from %s", other.key)
+				}
+			}
+		}
+	}
 
 	ck.atLeast("library.min_video_size_mb", l.MinVideoSizeMB, 1)
 	checkExts(ck, "library.video_extensions", l.VideoExtensions, true)

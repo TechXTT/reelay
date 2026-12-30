@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/TechXTT/reelay/internal/config"
+	"github.com/TechXTT/reelay/internal/fsprobe"
 	"github.com/TechXTT/reelay/internal/model"
 	"github.com/TechXTT/reelay/internal/parser"
 	"github.com/TechXTT/reelay/internal/store"
@@ -64,6 +65,18 @@ func (s *Service) ImportCompleted(ctx context.Context, grabID int64) error {
 	}
 	if grab.State != model.GrabImporting && grab.State != model.GrabCompleted {
 		return fmt.Errorf("grab %d is %s, not ready to import", grab.ID, grab.State)
+	}
+	if s.cfg.Library.NFSRoot != "" {
+		saveRoot := s.cfg.Downloader.SavePathTV
+		if grab.SubjectType == model.SubjectMovie {
+			saveRoot = s.cfg.Downloader.SavePathMovies
+		}
+		if !fsprobe.Within(saveRoot, grab.ContentPath) {
+			return fmt.Errorf("torrent content %s is outside its download directory %s", grab.ContentPath, saveRoot)
+		}
+		if err := fsprobe.NoSymlinks(s.cfg.Library.NFSRoot, grab.ContentPath); err != nil {
+			return err
+		}
 	}
 	release, err := s.store.Releases().Get(ctx, grab.ReleaseID)
 	if err != nil {

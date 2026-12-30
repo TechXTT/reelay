@@ -2,6 +2,11 @@
 /dist/
 /data/
 config.yaml
+/.env
+/.env.*
+!/.env.example
+/secrets/
+*.env
 *.db
 *.db-wal
 *.db-shm

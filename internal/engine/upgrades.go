@@ -181,6 +181,9 @@ func upgradeSkippable(err error) bool {
 // each item once per upgrade_interval. The search loop does the searching, and
 // a search that finds nothing returns the item to imported.
 func (e *Engine) UpgradeOnce(ctx context.Context) error {
+	if e.cfg.Downloader.AutomationDisabled {
+		return nil
+	}
 	var now = e.clock.Now().UTC()
 	var resolver = e.newUpgradeResolver()
 	var subjects []upgradeSubject
@@ -275,6 +278,9 @@ func (e *Engine) UpgradeOnce(ctx context.Context) error {
 // *NotUpgradableError or ErrUpgradeLimit when the item cannot start now, and
 // store.ErrNotFound for an unknown item.
 func (e *Engine) StartUpgrade(ctx context.Context, subject model.SubjectType, id int64) error {
+	if e.cfg.Downloader.AutomationDisabled {
+		return ErrAutomationDisabled
+	}
 	if e.cfg.Schedules.UpgradeInterval.Duration <= 0 {
 		return ErrUpgradesDisabled
 	}

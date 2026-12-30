@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/TechXTT/reelay/internal/config"
+	"github.com/TechXTT/reelay/internal/fsprobe"
 )
 
 func collectVideos(contentPath string, cfg config.Library) ([]string, error) {
@@ -49,6 +50,9 @@ func (s *Service) land(source, dest, root string) (method, replaced string, skip
 	if err = ensureInside(root, dest); err != nil {
 		return "", "", false, err
 	}
+	if s.cfg.Library.NFSRoot != "" {
+		return s.landNFS(source, dest, root)
+	}
 	if err = os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return "", "", false, fmt.Errorf("create destination folder: %w", err)
 	}
@@ -70,6 +74,73 @@ func (s *Service) land(source, dest, root string) (method, replaced string, skip
 
 	method, err = s.place(source, dest)
 	return method, replaced, false, err
+}
+
+// landNFS publishes new files with an exclusive hardlink. For upgrades it
+// stages the replacement and keeps the previous inode at its published path
+// until the final rename. The old torrent can continue seeding either inode.
+func (s *Service) landNFS(source, dest, root string) (string, string, bool, error) {
+	if err := fsprobe.NoSymlinks(s.cfg.Library.NFSRoot, dest); err != nil {
+		return "", "", false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+		return "", "", false, err
+	}
+	current, err := os.Lstat(dest)
+	if errors.Is(err, os.ErrNotExist) {
+		return "hardlink", "", false, s.link(source, dest)
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	if !current.Mode().IsRegular() {
+		return "", "", false, fmt.Errorf("destination is not a regular file: %s", dest)
+	}
+	input, err := os.Lstat(source)
+	if err != nil {
+		return "", "", false, err
+	}
+	if os.SameFile(current, input) {
+		return "hardlink", "", true, nil
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(dest), ".reelay-import-")
+	if err != nil {
+		return "", "", false, err
+	}
+	defer os.Remove(stage)
+	replacement := filepath.Join(stage, "replacement")
+	if err := s.link(source, replacement); err != nil {
+		return "", "", false, err
+	}
+	defer os.Remove(replacement)
+
+	var recycled string
+	if s.cfg.Library.RecycleDir != "" {
+		dir := filepath.Join(root, s.cfg.Library.RecycleDir)
+		if err := fsprobe.NoSymlinks(root, dir); err != nil {
+			return "", "", false, err
+		}
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return "", "", false, err
+		}
+		slot, err := os.MkdirTemp(dir, "upgrade-")
+		if err != nil {
+			return "", "", false, err
+		}
+		recycled = filepath.Join(slot, filepath.Base(dest))
+		if err := s.link(dest, recycled); err != nil {
+			_ = os.Remove(slot)
+			return "", "", false, err
+		}
+	}
+	if err := os.Rename(replacement, dest); err != nil {
+		if recycled != "" {
+			_ = os.Remove(recycled)
+			_ = os.Remove(filepath.Dir(recycled))
+		}
+		return "", "", false, err
+	}
+	return "hardlink", recycled, false, nil
 }
 
 // place lands source at dest using the first enabled strategy that works:
@@ -129,12 +200,16 @@ func copyVerified(source, dest string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := dest + ".reelay-part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	out, err := os.CreateTemp(filepath.Dir(dest), ".reelay-part-*")
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(tmp) }()
+	tmp := out.Name()
+	defer os.Remove(tmp)
+	if err := out.Chmod(0o640); err != nil {
+		_ = out.Close()
+		return err
+	}
 	h := sha256.New()
 	_, copyErr := io.Copy(io.MultiWriter(out, h), in)
 	closeErr := out.Close()

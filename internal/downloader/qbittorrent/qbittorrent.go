@@ -105,7 +105,7 @@ func New(cfg config.Downloader, opt Options) (*Client, error) {
 		httpClient = &http.Client{}
 	}
 	if httpClient.Jar == nil {
-		// A cookie jar is what makes the SID cookie persist across calls.
+		// Persist the session cookie using the name supplied by the server.
 		jar, err := cookiejar.New(nil)
 		if err != nil {
 			return nil, fmt.Errorf("qbittorrent: cookie jar: %w", err)
@@ -174,7 +174,7 @@ func (c *Client) EnsureCategory(ctx context.Context, name, savePath string) erro
 		path:   "/api/v2/torrents/createCategory",
 		form:   url.Values{"category": {name}, "savePath": {savePath}},
 		// 409 means "already exists".
-		okStatus: []int{http.StatusOK, http.StatusConflict},
+		okStatus: []int{http.StatusOK, http.StatusNoContent, http.StatusConflict},
 	})
 	if err != nil {
 		return err
@@ -186,11 +186,8 @@ func (c *Client) EnsureCategory(ctx context.Context, name, savePath string) erro
 // Add hands a magnet or a .torrent file to the client; exactly one of
 // req.Magnet and req.TorrentFile must be set.
 //
-// The returned hash comes from the magnet or the file, not from the client,
-// because torrents/add returns an empty body. Computing it here is the only way
-// to have a key to poll on, and it is why the magnet's hash is normalised to
-// lowercase hex — qBittorrent keys on that form, and a base32 magnet would
-// otherwise produce a hash the client has never heard of.
+// The returned hash comes from the magnet or the file so it also works with
+// older qBittorrent versions and magnets whose metadata is still pending.
 func (c *Client) Add(ctx context.Context, req downloader.AddRequest) (string, error) {
 	var hash string
 	var err error
@@ -236,15 +233,23 @@ func (c *Client) Add(ctx context.Context, req downloader.AddRequest) (string, er
 		path:        "/api/v2/torrents/add",
 		body:        body,
 		contentType: contentType,
+		okStatus:    []int{http.StatusOK, http.StatusAccepted, http.StatusNoContent},
 	})
 	if err != nil {
 		return "", err
 	}
-	// The API answers "Ok." on success and "Fails." when it rejects the
-	// payload, both with a 200, so the status code alone proves nothing.
-	if trimmed := strings.TrimSpace(string(resp)); trimmed != "" &&
-		!strings.EqualFold(trimmed, "Ok.") {
-		return "", fmt.Errorf("qbittorrent: add was rejected: %s", trimmed)
+	// Older clients put "Ok." or "Fails." in a 200 response. Newer clients
+	// report a per-torrent result for both an immediate and a pending add.
+	if answer := strings.TrimSpace(string(resp)); answer != "" && !strings.EqualFold(answer, "Ok.") {
+		var result struct {
+			Success int `json:"success_count"`
+			Pending int `json:"pending_count"`
+			Failed  int `json:"failure_count"`
+		}
+
+		if err := json.Unmarshal(resp, &result); err != nil || result.Failed != 0 || result.Success+result.Pending != 1 {
+			return "", fmt.Errorf("qbittorrent: add was rejected: %s", answer)
+		}
 	}
 
 	c.log.Info("torrent added", "hash", hash, "category", req.Category, "save_path", req.SavePath)

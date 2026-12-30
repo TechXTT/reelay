@@ -367,6 +367,42 @@ func TestBadCredentials(t *testing.T) {
 	}
 }
 
+func TestNoContentLoginAndCategoryCreation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/auth/login" {
+			http.SetCookie(w, &http.Cookie{Name: "QBT_SID_8080", Value: testSID, Path: "/"})
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if cookie, err := r.Cookie("QBT_SID_8080"); err != nil || cookie.Value != testSID {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v2/app/webapiVersion":
+			_, _ = io.WriteString(w, "2.15.1")
+		case "/api/v2/torrents/createCategory":
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v2/torrents/add":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"success_count":0,"pending_count":1,"failure_count":0,"added_torrent_ids":[]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	dl := newClient(t, testCfg(server.URL))
+	if err := dl.EnsureCategory(context.Background(), "reelay-tv", "/media/downloads/tv"); err != nil {
+		t.Fatal(err)
+	}
+	if dl.APIVersion() != "2.15.1" {
+		t.Fatalf("server version %q was not recorded after login", dl.APIVersion())
+	}
+	if hash, err := dl.Add(context.Background(), downloader.AddRequest{Category: "reelay-tv", Magnet: testMagnet}); err != nil || hash != "24f8d55d8b3f94e28f53e1d8ae821836bc69be99" {
+		t.Fatalf("pending torrent add: %q, %v", hash, err)
+	}
+}
+
 // The behaviour that matters most in a long-running process: the session
 // expires roughly hourly and the poll must recover without surfacing an error.
 func TestTransparentReauthOnSessionExpiry(t *testing.T) {

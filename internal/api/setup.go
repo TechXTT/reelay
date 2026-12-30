@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,7 +11,32 @@ import (
 
 	"github.com/TechXTT/reelay/internal/engine"
 	"github.com/TechXTT/reelay/internal/fsprobe"
+	"github.com/TechXTT/reelay/internal/indexer"
 )
+
+// CheckIndexer reports endpoint availability and the circuit breaker state
+// without making a network request.
+func CheckIndexer(ctx context.Context, ix indexer.Indexer) CheckResult {
+	var breakerErr = ix.Healthy(ctx)
+
+	if source, ok := ix.(interface{ Availability() (error, bool) }); ok {
+		probeErr, checked := source.Availability()
+		switch {
+		case errors.Is(probeErr, indexer.ErrUnsupported):
+			return CheckResult{Status: StatusDegraded, Detail: "Torznab endpoint reports that search is unavailable."}
+		case probeErr != nil:
+			return CheckResult{Status: StatusDegraded, Detail: probeErr.Error()}
+		case breakerErr == nil && !checked:
+			return CheckResult{Status: StatusSkipped, Detail: "Waiting for the first Torznab capabilities check."}
+		case breakerErr == nil:
+			return CheckResult{Status: StatusOK, Detail: "Torznab capabilities check succeeded."}
+		}
+	}
+	if breakerErr != nil {
+		return CheckResult{Status: StatusDegraded, Detail: breakerErr.Error()}
+	}
+	return CheckResult{Status: StatusOK}
+}
 
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) error {
 	var ctx, cancel = context.WithTimeout(r.Context(), 10*time.Second)
@@ -28,32 +54,49 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) error {
 	if s.downloader != nil {
 		add("Download client", s.downloader.Healthy(ctx), "Check the URL, credentials, and Reelay categories in the download client.")
 	}
-	for _, indexer := range s.indexers {
-		add("Indexer "+indexer.Name(), indexer.Healthy(ctx), "Check the endpoint and credentials; wait for the circuit-breaker retry time.")
-		if checks[len(checks)-1]["status"] == "ok" {
-			checks[len(checks)-1]["detail"] = "Circuit breaker permits searches; connectivity is checked during a search."
+	for _, ix := range s.indexers {
+		result := CheckIndexer(ctx, ix)
+		if result.Status == StatusDegraded {
+			result.Status = StatusDown
+		}
+		if result.Detail == "" {
+			result.Detail = "Circuit breaker permits searches; connectivity is checked during a search."
+		}
+		checks = append(checks, map[string]any{
+			"name": "Indexer " + ix.Name(), "status": result.Status, "detail": result.Detail,
+			"action": "Check the endpoint and credentials; wait for the circuit-breaker retry time.",
+		})
+	}
+	if s.cfg.Library.NFSRoot != "" && s.engine != nil {
+		free, err := s.engine.MediaStorage(ctx)
+		add("Shared NFS media storage", err, "Check the TrueNAS mount, service UID/GID, hardlink permissions, and free-space reserve.")
+		checks[len(checks)-1]["available_bytes"] = free
+	} else {
+		for name, root := range map[string]string{"TV library": s.cfg.Library.TVRoot, "Movie library": s.cfg.Library.MovieRoot} {
+			info, err := os.Stat(root)
+			if err == nil && !info.IsDir() {
+				err = os.ErrInvalid
+			}
+			add(name, err, "Mount the library at the configured path and grant the service account access.")
+			available, spaceErr := fsprobe.FreeSpace(root)
+			detail := "Available disk space"
+			reserve := uint64(s.cfg.Downloader.MinFreeSpaceMB) << 20
+			belowReserve := spaceErr == nil && reserve > 0 && available < reserve
+			if spaceErr != nil {
+				detail = spaceErr.Error()
+			} else if belowReserve {
+				detail = fmt.Sprintf("Available disk space is below the configured reserve of %d MB (downloader.min_free_space_mb)", s.cfg.Downloader.MinFreeSpaceMB)
+			}
+			checks = append(checks, map[string]any{"name": name + " free space", "status": map[bool]string{true: "ok", false: "down"}[spaceErr == nil && !belowReserve], "detail": detail, "available_bytes": available, "action": "Keep enough space for downloaded media and for a copy when hardlinks are unavailable."})
+		}
+		for _, mapping := range s.cfg.Downloader.PathMappings {
+			_, err := os.Stat(mapping.LocalPrefix)
+			add("Download path "+mapping.DownloaderPrefix, err, "Map the download client's path to the same files mounted at local_prefix on the Reelay host.")
 		}
 	}
-	for name, root := range map[string]string{"TV library": s.cfg.Library.TVRoot, "Movie library": s.cfg.Library.MovieRoot} {
-		info, err := os.Stat(root)
-		if err == nil && !info.IsDir() {
-			err = os.ErrInvalid
-		}
-		add(name, err, "Mount the library at the configured path and grant the service account access.")
-		available, spaceErr := fsprobe.FreeSpace(root)
-		detail := "Available disk space"
-		reserve := uint64(s.cfg.Downloader.MinFreeSpaceMB) << 20
-		belowReserve := spaceErr == nil && reserve > 0 && available < reserve
-		if spaceErr != nil {
-			detail = spaceErr.Error()
-		} else if belowReserve {
-			detail = fmt.Sprintf("Available disk space is below the configured reserve of %d MB (downloader.min_free_space_mb)", s.cfg.Downloader.MinFreeSpaceMB)
-		}
-		checks = append(checks, map[string]any{"name": name + " free space", "status": map[bool]string{true: "ok", false: "down"}[spaceErr == nil && !belowReserve], "detail": detail, "available_bytes": available, "action": "Keep enough space for downloaded media and for a copy when hardlinks are unavailable."})
-	}
-	for _, mapping := range s.cfg.Downloader.PathMappings {
-		_, err := os.Stat(mapping.LocalPrefix)
-		add("Download path "+mapping.DownloaderPrefix, err, "Map the download client's path to the same files mounted at local_prefix on the Reelay host.")
+	if s.cfg.Downloader.AutomationDisabled {
+		checks = append(checks, map[string]any{"name": "Download and import automation", "status": "skipped",
+			"detail": "Disabled in configuration", "action": "Enable automation after reconciling the old and new download queues."})
 	}
 	users, err := s.store.Recommendations().Users(ctx)
 	if err != nil {

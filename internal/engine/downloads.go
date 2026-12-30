@@ -14,6 +14,8 @@ import (
 
 const downloadsPausedKey = "downloads.paused"
 
+var ErrAutomationDisabled = errors.New("download and import automation is disabled in configuration")
+
 // DownloadsPaused reports the operator-controlled global transfer state.
 func (e *Engine) DownloadsPaused(ctx context.Context) (bool, error) {
 	value, err := e.store.KV().Get(ctx, downloadsPausedKey)
@@ -37,6 +39,16 @@ func (e *Engine) SetDownloadsPaused(ctx context.Context, paused bool) (int, erro
 	e.downloadControlMu.Lock()
 	defer e.downloadControlMu.Unlock()
 
+	if !paused {
+		if e.cfg.Downloader.AutomationDisabled {
+			return 0, ErrAutomationDisabled
+		}
+		if e.mediaCheck != nil {
+			if _, err := e.MediaStorage(ctx); err != nil {
+				return 0, err
+			}
+		}
+	}
 	previous, err := e.DownloadsPaused(ctx)
 	if err != nil {
 		return 0, err

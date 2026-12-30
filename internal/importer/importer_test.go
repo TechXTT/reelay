@@ -45,6 +45,51 @@ func TestLandHardlinkAndExistingSkip(t *testing.T) {
 	}
 }
 
+func TestNFSImportKeepsSeedInodeAndFailedUpgradeKeepsLibrary(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "library")
+	if err := os.Mkdir(root, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	source, upgrade := filepath.Join(dir, "source.mkv"), filepath.Join(dir, "upgrade.mkv")
+	writeSized(t, source, 1024)
+	writeSized(t, upgrade, 1024)
+	cfg := importerConfig(root, root)
+	cfg.Library.NFSRoot = dir
+	cfg.Library.RecycleDir = ".recycle"
+	service := &Service{cfg: cfg, link: os.Link}
+	dest := filepath.Join(root, "movie.mkv")
+	if method, _, _, err := service.land(source, dest, root); err != nil || method != "hardlink" {
+		t.Fatalf("first import: %s %v", method, err)
+	}
+	original, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.link = func(string, string) error { return syscall.EXDEV }
+	if _, _, _, err := service.land(upgrade, dest, root); !errors.Is(err, syscall.EXDEV) {
+		t.Fatalf("cross-device link should refuse an upgrade: %v", err)
+	}
+	if after, err := os.Stat(dest); err != nil || !os.SameFile(original, after) {
+		t.Fatalf("failed upgrade changed the library inode: %v", err)
+	}
+	service.link = os.Link
+	method, recycled, skipped, err := service.land(upgrade, dest, root)
+	if err != nil || method != "hardlink" || skipped {
+		t.Fatalf("upgrade: %s %t %v", method, skipped, err)
+	}
+	for _, pair := range [][2]string{{source, recycled}, {upgrade, dest}} {
+		left, err := os.Stat(pair[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		right, err := os.Stat(pair[1])
+		if err != nil || !os.SameFile(left, right) {
+			t.Fatalf("%s and %s must have the same inode: %v", pair[0], pair[1], err)
+		}
+	}
+}
+
 func TestLandEXDEVFallsBackToVerifiedCopy(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "source.mkv")

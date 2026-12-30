@@ -29,11 +29,11 @@ func writeConfig(t *testing.T, mutate func(s string) string) string {
 	}
 
 	s := string(raw)
-	s = strings.Replace(s, `tv_root: "//nas/Series"`, `tv_root: `+quote(tv), 1)
-	s = strings.Replace(s, `movie_root: "//nas/Movies"`, `movie_root: `+quote(movies), 1)
-	s = strings.Replace(s, `save_path_tv: "//nas/Series/.reelay-downloads"`,
+	s = strings.Replace(s, `tv_root: "/media/library/tv"`, `tv_root: `+quote(tv), 1)
+	s = strings.Replace(s, `movie_root: "/media/library/movies"`, `movie_root: `+quote(movies), 1)
+	s = strings.Replace(s, `save_path_tv: "/media/downloads/tv"`,
 		`save_path_tv: `+quote(filepath.Join(tv, ".reelay-downloads")), 1)
-	s = strings.Replace(s, `save_path_movies: "//nas/Movies/.reelay-downloads"`,
+	s = strings.Replace(s, `save_path_movies: "/media/downloads/movies"`,
 		`save_path_movies: `+quote(filepath.Join(movies, ".reelay-downloads")), 1)
 	if mutate != nil {
 		s = mutate(s)
@@ -49,10 +49,7 @@ func writeConfig(t *testing.T, mutate func(s string) string) string {
 func quote(s string) string { return `"` + filepath.ToSlash(s) + `"` }
 
 func TestTorznabConfigAcceptsEndpointAndRejectsEmbeddedCredential(t *testing.T) {
-	path := writeConfig(t, func(s string) string {
-		s = strings.Replace(s, "type: piratebay", "type: torznab", 1)
-		return strings.Replace(s, `base_url: "https://apibay.org"`, "base_url: \"http://127.0.0.1:9696/1/api\"\n    api_key_env: REELAY_PROWLARR_API_KEY", 1)
-	})
+	path := writeConfig(t, nil)
 	cfg, _, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -81,14 +78,11 @@ func TestExampleConfigIsValid(t *testing.T) {
 	if cfg.Schedules.SearchInterval.String() != "15m0s" {
 		t.Errorf("search_interval = %s, want 15m0s", cfg.Schedules.SearchInterval)
 	}
-	if len(cfg.Indexers) != 1 || cfg.Indexers[0].Name != "tpb" {
+	if len(cfg.Indexers) != 1 || cfg.Indexers[0].Name != "prowlarr" {
 		t.Fatalf("indexers = %+v", cfg.Indexers)
 	}
-	// Deliberately slow: this indexer signals throttling by returning its
-	// no-results row, so a too-fast default degrades searches silently rather
-	// than erroring. See the comment in config.example.yaml.
-	if got := cfg.Indexers[0].RateLimitPerSecond; got != 0.1 {
-		t.Errorf("rate_limit_per_second = %v, want 0.1", got)
+	if cfg.Indexers[0].Enabled {
+		t.Error("example must wait for an operator to configure a source")
 	}
 	if p := cfg.DefaultProfile(); p == nil || p.Name != "TV 1080p" {
 		t.Errorf("DefaultProfile() = %+v, want TV 1080p", p)

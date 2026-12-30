@@ -53,6 +53,7 @@ type Engine struct {
 	searchSem         chan struct{}
 	downloadControlMu sync.Mutex
 	freeSpace         func(path string) (uint64, error)
+	mediaCheck        func(context.Context) (uint64, error)
 	spaceWarnOnce     sync.Once
 
 	backupMu      sync.Mutex // guards the two fields below
@@ -94,6 +95,11 @@ func New(opt Options) (*Engine, error) {
 	if opt.FreeSpace == nil {
 		opt.FreeSpace = fsprobe.FreeSpace
 	}
+	var mediaCheck func(context.Context) (uint64, error)
+
+	if opt.Config.Library.NFSRoot != "" {
+		mediaCheck = opt.Config.NFSProbe().Check
+	}
 	concurrency := opt.Config.Runtime.SearchConcurrency
 	if concurrency <= 0 {
 		concurrency = 4
@@ -102,7 +108,7 @@ func New(opt Options) (*Engine, error) {
 		store: opt.Store, cfg: opt.Config, indexers: opt.Indexers,
 		downloader: opt.Downloader, tvmaze: opt.TVmaze, importer: opt.Importer,
 		pathMapper: opt.PathMapper,
-		clock:      opt.Clock, freeSpace: opt.FreeSpace, log: opt.Logger, events: opt.Events,
+		clock:      opt.Clock, freeSpace: opt.FreeSpace, mediaCheck: mediaCheck, log: opt.Logger, events: opt.Events,
 		searchSem:     make(chan struct{}, concurrency),
 		searchTrigger: make(chan struct{}, 1), statusTrigger: make(chan struct{}, 1),
 		metadataTrigger: make(chan struct{}, 1), recentTrigger: make(chan struct{}, 1),

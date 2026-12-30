@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/TechXTT/reelay/internal/clock"
@@ -31,12 +32,13 @@ type Options struct {
 }
 
 type Client struct {
-	cfg     config.Indexer
-	key     string
-	base    *url.URL
-	http    *http.Client
-	limiter *rate.Limiter
-	breaker *indexer.Breaker
+	cfg          config.Indexer
+	key          string
+	base         *url.URL
+	http         *http.Client
+	limiter      *rate.Limiter
+	breaker      *indexer.Breaker
+	availability atomic.Pointer[availabilityResult]
 }
 
 func New(cfg config.Indexer, opt Options) (*Client, error) {
@@ -70,14 +72,18 @@ func (c *Client) Healthy(context.Context) error { return c.breaker.Allow() }
 func (c *Client) BreakerState() indexer.BreakerState { return c.breaker.State() }
 
 func (c *Client) get(ctx context.Context, query url.Values) (*http.Response, error) {
-	var endpoint = *c.base
-
 	if err := c.breaker.Allow(); err != nil {
 		return nil, err
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
+	return c.request(ctx, query)
+}
+
+func (c *Client) request(ctx context.Context, query url.Values) (*http.Response, error) {
+	var endpoint = *c.base
+
 	if c.key != "" {
 		query.Set("apikey", c.key)
 	}
@@ -100,6 +106,19 @@ func (c *Client) get(ctx context.Context, query url.Values) (*http.Response, err
 
 func (c *Client) Probe(ctx context.Context) error {
 	var bounded, cancel = context.WithTimeout(ctx, c.cfg.RequestTimeout.Duration)
+
+	defer cancel()
+	err := probeCapabilities(bounded, c.get)
+	switch {
+	case err == nil:
+		c.breaker.Success()
+	case !errors.Is(err, indexer.ErrUnsupported):
+		c.breaker.Failure(err)
+	}
+	return err
+}
+
+func probeCapabilities(ctx context.Context, get func(context.Context, url.Values) (*http.Response, error)) error {
 	var payload struct {
 		XMLName xml.Name `xml:"caps"`
 		Search  struct {
@@ -107,22 +126,53 @@ func (c *Client) Probe(ctx context.Context) error {
 		} `xml:"searching>search"`
 	}
 
-	defer cancel()
-	response, err := c.get(bounded, url.Values{"t": {"caps"}})
+	response, err := get(ctx, url.Values{"t": {"caps"}})
 	if err != nil {
-		c.breaker.Failure(err)
 		return err
 	}
 	defer response.Body.Close()
 	if err := xml.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&payload); err != nil {
-		c.breaker.Failure(err)
 		return errors.New("invalid Torznab capabilities response")
 	}
 	if payload.Search.Available != "yes" {
 		return indexer.ErrUnsupported
 	}
-	c.breaker.Success()
 	return nil
+}
+
+type availabilityResult struct {
+	err error
+}
+
+// Availability reports the most recently completed dashboard probe.
+func (c *Client) Availability() (err error, checked bool) {
+	result := c.availability.Load()
+	if result == nil {
+		return nil, false
+	}
+	return result.err, true
+}
+
+// MonitorAvailability checks capabilities immediately and periodically until ctx
+// is canceled. These requests are independent of search pacing and recovery.
+func (c *Client) MonitorAvailability(ctx context.Context) {
+	var ticker = time.NewTicker(time.Minute)
+
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		bounded, cancel := context.WithTimeout(ctx, min(3*time.Second, c.cfg.RequestTimeout.Duration))
+		err := probeCapabilities(bounded, c.request)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		c.availability.Store(&availabilityResult{err: err})
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // maxItems bounds how many feed items one search decodes and considers.

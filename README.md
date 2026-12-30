@@ -6,13 +6,12 @@ matching releases, scores them against a quality profile, hands the winner to a
 torrent client, and files the finished download into a media library layout that
 Jellyfin or Plex can read.
 
-Same functional category as Sonarr, Radarr and Prowlarr — one binary, no
-runtime, no database server.
+Reelay is the request, discovery, scoring and import service. Prowlarr supplies
+Torznab indexers and qBittorrent handles transfers. Jellyfin serves playable
+media and syncs per-user Discover, trials and availability through the plugin.
 
-**Status: implemented and activated locally; complete live journeys remain to verify.**
-Discover previews, request tracking and recovery, Torznab support, recommendation
-controls, and backup/restore are implemented. Follow the
-[activation checklist](docs/setup-checklist.md) to configure and run this build.
+The [Proxmox deployment guide](PROXMOX_DEPLOYMENT.md) covers a Debian Compose VM,
+TrueNAS NFS, a separate Jellyfin LXC, and a reversible migration from Windows.
 
 ## Features
 
@@ -32,7 +31,7 @@ controls, and backup/restore are implemented. Follow the
    persisted diagnostics, and accepted-release selection.
 9. Per-user language and genre preferences, familiarity/diversity controls,
    dismissal undo, editable personal ratings, and sync freshness.
-10. Pirate Bay and magnet-capable Torznab sources, including Prowlarr.
+10. Torznab sources including Prowlarr, with magnet and torrent-file support.
 11. Availability webhooks, playable Jellyfin links, setup/path checks, free-space
     visibility, and consistent SQLite backups with validated restore.
 12. Series trials: one episode, three episodes, or the first season, followed by
@@ -66,64 +65,31 @@ leaves other users' monitoring and shared downloads intact. The vote is required
 to expand that trial; it does not block browsing or playback of other titles.
 Trial tracking requires Jellyfin plugin v0.1.6 or later.
 
-## Why Go
-
-1. One static binary. `GOOS=linux GOARCH=arm GOARM=7 go build` produces
-  something you `scp` onto a NAS with no venv, no `node_modules`, no runtime.
-2. The SQLite driver is pure Go (`modernc.org/sqlite`), so cross-compiling to
-  32-bit ARM stays a one-liner. Do not swap it for `mattn/go-sqlite3`; cgo
-  breaks exactly that.
-3. ~20–40 MB resident for a daemon that has to share 256 MB with DSM.
-4. A branchy state machine gets compile-time exhaustiveness instead of a runtime
-  surprise where an item silently stalls in a state nobody handles.
-
 ## Quickstart
 
-```bash
-cp config.example.yaml config.yaml
-# edit library.tv_root, library.movie_root, downloader.* and the indexer base_url
-./reelay --config config.yaml --check   # validate config + schema, then exit
-./reelay --config config.yaml           # serve
-```
+1. Follow the [deployment guide](PROXMOX_DEPLOYMENT.md) to mount TrueNAS at
+   `/srv/media` and prepare the local SSD configuration and state directories.
+2. Copy `.env.example` to `.env` and `config.example.yaml` to `config.yaml`.
+   Set a bearer token, the media UID/GID and the Debian VM's LAN bind address.
+   Keep the example's automation hold until you configure qBittorrent and Torznab.
+3. Build and verify the mount before starting any automation.
 
-On Windows use `make.ps1` instead of `make` (GNU make on Windows resolves
-recipes through the WSL `sh` on PATH, which does not share the Windows
-filesystem view):
+   ```sh
+   docker compose config --quiet
+   docker compose build reelay
+   docker compose run --rm --no-deps storage-preflight
+   ```
 
-```powershell
-.\make.ps1 web
-.\make.ps1 build
-.\make.ps1 check
-.\make.ps1 run
-```
+4. Configure the [mount-ordered launch](PROXMOX_DEPLOYMENT.md#4-enforce-launch-order-and-recover-storage).
+   Open the Reelay URL on the Debian VM's configured LAN address and review
+   **Settings → Setup checks**.
 
-Verify it is alive:
-
-```bash
-curl -s localhost:7878/api/v1/ping
-curl -s -H "Authorization: Bearer $REELAY_SERVER_AUTH_TOKEN" localhost:7878/api/v1/health
-```
-
-Open `http://127.0.0.1:7878/` for the embedded UI.
-
-For an existing installation, preserve the database before running this build:
-`--check` applies migrations, and `--backup` also migrates before taking its
-snapshot. Follow the [upgrade and setup checklist](docs/setup-checklist.md)
-for the shutdown backup, Prowlarr credentials, and Jellyfin setup.
-
-### Docker quickstart
-
-The Compose file mounts qBittorrent and Reelay into the same `media` volume so
-hardlinks work. Configure paths under `/media`, set the downloader URL to
-`http://qbittorrent:8080`, then run:
-
-```bash
-docker compose up -d --build
-docker compose logs -f reelay
-```
-
-The DS214se has no Docker package. Use the ARMv7 binary there; Compose is for
-the desktop topology and newer NAS hosts.
+When moving an existing database, stop the old Reelay and make an offline copy
+with any accompanying WAL and SHM files before running the new binary.
+Startup, `--check`, and `--backup` can apply migrations. Follow the
+[migration and rollback instructions](PROXMOX_DEPLOYMENT.md#6-migrate-the-windows-deployment).
+The [Windows activation checklist](docs/setup-checklist.md) describes the
+previous native deployment.
 
 ### Flags
 
@@ -132,6 +98,7 @@ the desktop topology and newer NAS hosts.
 | `--config`  | Path to the config file (default `config.yaml`)    |
 | `--dev`     | Text logs at debug level instead of JSON at `info` |
 | `--check`   | Validate config and apply migrations, then exit    |
+| `--check-storage` | Verify the NFS mount, hardlinks and reserve without opening SQLite |
 | `--version` | Print version and exit                             |
 | `--search`  | Run a one-shot parsed and scored indexer search    |
 | `--grab`    | Hand one magnet to qBittorrent and follow status   |
@@ -170,12 +137,11 @@ reserved episodes. Multi-season packs receive an over-fetch penalty so a
 bounded season pack wins when both can satisfy the current season.
 
 For Prowlarr, set the indexer's `type: torznab`, use its endpoint as `base_url`
-(for example `http://127.0.0.1:9696/1/api`), and set
+(for example `http://prowlarr:9696/1/api` inside Compose), and set
 `api_key_env: REELAY_PROWLARR_API_KEY`. Supply that variable to the Reelay
 process. The Prowlarr key and TMDB key are separate credentials. Torznab accepts
-video results with a usable magnet or infohash; torrent-file-only results are
-skipped. See the [configuration checklist](docs/setup-checklist.md#configure-prowlarr)
-for the full entry and remote-host addressing.
+video results with a usable magnet, infohash or supported torrent-file URL.
+See the [Compose configuration](PROXMOX_DEPLOYMENT.md#3-prepare-the-compose-stack).
 
 ## Storage
 
@@ -191,8 +157,8 @@ database containing a migration the binary does not know about (a downgrade) is
 refused rather than operated on.
 
 **Keep `database.path` on local disk.** SQLite WAL relies on shared-memory
-locking that SMB and NFS do not provide. Reelay warns if the path looks
-networked.
+locking that SMB and NFS do not provide. With NFS deployment mode enabled,
+Reelay checks the database filesystem before opening SQLite.
 
 Settings provides **Download database backup**. The CLI also supports
 `reelay --config config.yaml --backup backups/reelay.db`; the destination must
@@ -201,62 +167,28 @@ It validates SQLite integrity and migration checksums and refuses to overwrite
 an existing file. See [backup and restore](docs/setup-checklist.md#backup-and-restore).
 Keep configuration and media backups separately; the snapshot contains SQLite state.
 
-## Hardlinking, and why it is probed at startup
+## Media layout
 
-Imports hardlink by default so the torrent client keeps seeding the same bytes
-that are now in your library — no second copy, no re-upload. That only works
-when the download folder and the library are on the same filesystem.
-
-The catch on a NAS: **hardlinks cannot cross SMB shares**, even when both shares
-live on one physical volume, because SMB expresses a link relative to the share
-root. So each `downloader.save_path_*` has to live *inside* the library share it
-feeds.
-
-Reelay probes this on startup — one temp file, one `link()`, one `os.SameFile`
-inode comparison, then cleanup — and reports the verdict in the log and on
-`/api/v1/health`. Some SMB and FUSE layers satisfy `link()` by copying, which
-looks like success and quietly doubles your disk use; the inode check catches
-that. Finding out at startup rather than three hours into a download is the whole
-point.
-
-### NAS layout that works
-
-```
-//nas/Series/                      <- library.tv_root, and the Jellyfin "Shows" library
-    .reelay-downloads/             <- downloader.save_path_tv  (+ an empty .ignore file)
-    Some Show (2019)/Season 01/...
-
-//nas/Movies/                      <- library.movie_root, and the Jellyfin "Movies" library
-    .reelay-downloads/             <- downloader.save_path_movies  (+ .ignore)
-    Some Film (2024)/...
+```text
+/media/                  # /srv/media on Debian, one TrueNAS NFS dataset
+  downloads/
+    movies/              # qBittorrent reelay-movies
+    tv/                  # qBittorrent reelay-tv
+  library/
+    movies/              # Jellyfin read-only Movies library
+    tv/                  # Jellyfin read-only Shows library
 ```
 
-The dot prefix plus an empty `.ignore` file keeps Jellyfin and Plex from
-scanning in-progress downloads while still letting them scan the library around
-it.
+Both containers see the same paths. Use ordinary directories in one dataset so
+hardlinks preserve the download inode for qBittorrent seeding. An upgrade
+stages a hardlink and atomically renames it into place. With storage NFS mode
+enabled, missing mounts, permission failures and low free space hold Reelay's
+grabs and imports. Settings and the authenticated health endpoint report the
+live check. New releases must fit above the configured free-space reserve.
 
-Write UNC paths in YAML with **forward slashes** (`//nas/Series`) or in single
-quotes (`'\\nas\Series'`). In double-quoted YAML a backslash is an escape
-character, so `"\\nas\Series"` is a bug waiting to happen.
-
-`library.recycle_dir` is a bare folder name, not a path: it is created inside
-whichever library root holds the file being replaced, so an upgrade is a rename
-instead of a copy. With two roots on two shares, one absolute recycle path could
-only ever be same-volume for one of them.
-
-For the Synology, mount one NFS export containing both the library and its
-download folder. NFS supports `link()` in this layout and is the recommended
-setup. SMB/CIFS hardlinks are unreliable; Reelay will report the startup probe
-as degraded and use copy+verify, which doubles space and network traffic.
-
-### Remote path mapping
-
-If Reelay and the download client run on different machines, or the client runs
-in a container, the path the client reports is not the path Reelay can open.
-`downloader.path_mappings` translates prefixes, longest match first. Prefix
-matching is case-insensitive and slash-agnostic on Windows, because a
-containerised qBittorrent reports POSIX paths that a Windows Reelay has to
-recognise.
+For other native deployments, `downloader.path_mappings` translates the client
+path to the local path using the longest matching prefix. Linux paths match case
+exactly. Drive-letter and UNC prefixes match Windows path semantics.
 
 ## Jellyfin
 
@@ -381,6 +313,9 @@ The Jellyfin targets are pinned in `plugin/Directory.Build.props`. The Jellyfin
 
 ## Development
 
+Building from source requires Go 1.26 or newer. CI and the Docker build use
+Go 1.27 and Node.js 22.
+
 ```bash
 make build      # or .\make.ps1 build
 make test
@@ -396,8 +331,8 @@ only 32-bit MinGW cannot build it (`cc1.exe: sorry, unimplemented: 64-bit mode
 not compiled in`); install MSYS2 UCRT64 or TDM-GCC-64, or let CI cover it — the
 GitHub Actions workflow runs `-race` on Linux on every push.
 
-The direct Go dependency set is `modernc.org/sqlite`, `gopkg.in/yaml.v3`, and
-`golang.org/x/time`. The standard library supplies routing, gzip, SSE, clients,
+The direct Go dependency set is `modernc.org/sqlite`, `gopkg.in/yaml.v3`,
+`golang.org/x/time`, and `golang.org/x/sys`. The standard library supplies routing, gzip, SSE, clients,
 filesystem work, and test fakes. The frontend uses TypeScript and Vite only as
 development dependencies and has no runtime framework. Plugin production
 dependencies are the exact `Jellyfin.Controller` and `Jellyfin.Model` packages;
@@ -418,8 +353,8 @@ and backup/restore.
 ## Legal
 
 Reelay is a generic automation tool for indexers and download clients. It ships
-with no content or indexer credentials. The example configuration includes a
-public indexer endpoint; you choose and configure the sources. Reelay
+with no content or indexer credentials. Enable the example Torznab entry after
+configuring your sources. Reelay
 neither hosts nor distributes anything. It speaks to whatever services you point
 it at. Ensuring you have the right to download and store what you queue is the
 operator's responsibility, and copyright law varies by jurisdiction.

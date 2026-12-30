@@ -220,7 +220,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) error {
 	indexers := make([]map[string]any, 0, len(s.cfg.Indexers))
 	for _, item := range s.cfg.Indexers {
 		indexers = append(indexers, map[string]any{"name": item.Name, "type": item.Type,
-			"base_url": item.BaseURL, "enabled": item.Enabled, "rate_limit_per_second": item.RateLimitPerSecond})
+			"base_url": item.BaseURL, "enabled": item.Enabled, "fallback": item.Fallback, "rate_limit_per_second": item.RateLimitPerSecond})
 	}
 	return reply(w, r, http.StatusOK, map[string]any{
 		"server": map[string]any{"bind": s.cfg.Server.Bind, "port": s.cfg.Server.Port,

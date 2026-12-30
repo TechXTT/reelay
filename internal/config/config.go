@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/TechXTT/reelay/internal/fsprobe"
 	"gopkg.in/yaml.v3"
 )
 
@@ -110,6 +111,7 @@ type Indexer struct {
 	Name               string   `yaml:"name"`
 	Type               string   `yaml:"type"`
 	Enabled            bool     `yaml:"enabled"`
+	Fallback           bool     `yaml:"fallback"`
 	BaseURL            string   `yaml:"base_url"`
 	APIKey             string   `yaml:"api_key" json:"-"`
 	APIKeyEnv          string   `yaml:"api_key_env"`
@@ -129,19 +131,20 @@ type PathMapping struct {
 }
 
 type Downloader struct {
-	Type            string        `yaml:"type"`
-	URL             string        `yaml:"url"`
-	Username        string        `yaml:"username"`
-	Password        string        `yaml:"password"`
-	CategoryTV      string        `yaml:"category_tv"`
-	CategoryMovies  string        `yaml:"category_movies"`
-	SavePathTV      string        `yaml:"save_path_tv"`
-	SavePathMovies  string        `yaml:"save_path_movies"`
-	AddPaused       bool          `yaml:"add_paused"`
-	StallTimeout    Duration      `yaml:"stall_timeout"`
-	PathMappings    []PathMapping `yaml:"path_mappings"`
-	MinFreeSpaceMB  int           `yaml:"min_free_space_mb"` // MiB to keep free after a grab; 0 = release must only fit
-	MaxUpgradeGrabs int           `yaml:"max_upgrade_grabs"` // concurrent upgrade downloads; used only when schedules.upgrade_interval > 0
+	AutomationDisabled bool          `yaml:"automation_disabled"`
+	Type               string        `yaml:"type"`
+	URL                string        `yaml:"url"`
+	Username           string        `yaml:"username"`
+	Password           string        `yaml:"password"`
+	CategoryTV         string        `yaml:"category_tv"`
+	CategoryMovies     string        `yaml:"category_movies"`
+	SavePathTV         string        `yaml:"save_path_tv"`
+	SavePathMovies     string        `yaml:"save_path_movies"`
+	AddPaused          bool          `yaml:"add_paused"`
+	StallTimeout       Duration      `yaml:"stall_timeout"`
+	PathMappings       []PathMapping `yaml:"path_mappings"`
+	MinFreeSpaceMB     int           `yaml:"min_free_space_mb"` // MiB to keep free after a grab; 0 = release must only fit
+	MaxUpgradeGrabs    int           `yaml:"max_upgrade_grabs"` // concurrent upgrade downloads; used only when schedules.upgrade_interval > 0
 }
 
 type Metadata struct {
@@ -153,6 +156,7 @@ type Metadata struct {
 }
 
 type Library struct {
+	NFSRoot   string `yaml:"nfs_root"`
 	TVRoot    string `yaml:"tv_root"`
 	MovieRoot string `yaml:"movie_root"`
 	Hardlink  bool   `yaml:"hardlink"`
@@ -322,6 +326,11 @@ func Load(path string) (cfg *Config, warnings []string, err error) {
 
 // Addr is the listen address for the HTTP server.
 func (c *Config) Addr() string { return net.JoinHostPort(c.Server.Bind, strconv.Itoa(c.Server.Port)) }
+
+func (c *Config) NFSProbe() *fsprobe.NFSProbe {
+	return fsprobe.NewNFSProbe(c.Library.NFSRoot, c.Downloader.SavePathTV, c.Library.TVRoot,
+		c.Downloader.SavePathMovies, c.Library.MovieRoot)
+}
 
 // DefaultProfile returns the seed profile flagged default, else the first.
 func (c *Config) DefaultProfile() *Profile {

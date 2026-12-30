@@ -14,8 +14,12 @@ import (
 )
 
 const downloadClientUnavailable = "download client unavailable: "
+const nfsPausedTransfer = "paused transfer while waiting for NFS storage: "
 
 func (e *Engine) StatusOnce(ctx context.Context) (err error) {
+	if e.cfg.Downloader.AutomationDisabled {
+		return nil
+	}
 	var filesChecked bool
 
 	defer func() {
@@ -26,11 +30,16 @@ func (e *Engine) StatusOnce(ctx context.Context) (err error) {
 			err = errors.Join(err, e.downloadFilesChecked(context.WithoutCancel(ctx)))
 		}
 		err = errors.Join(err, e.flushIncidents(context.WithoutCancel(ctx),
-			store.IncidentDownloadClient, store.IncidentLibrary, downloadFilesScope))
+			store.IncidentDownloadClient, store.IncidentLibrary, store.IncidentStorage, downloadFilesScope))
 	}()
 	grabs, err := e.store.Grabs().Active(ctx)
 	if err != nil {
 		return err
+	}
+	if e.mediaCheck != nil {
+		if hold := e.checkNFS(ctx, 0); hold != nil {
+			return e.holdTransfersForNFS(ctx, grabs, hold)
+		}
 	}
 	filesChecked = true
 	if len(grabs) == 0 {
@@ -89,6 +98,21 @@ func (e *Engine) StatusOnce(ctx context.Context) (err error) {
 
 		status, ok := byHash[strings.ToLower(grab.TorrentHash)]
 		if ok {
+			if strings.HasPrefix(grab.LastError, nfsPausedTransfer) && status.State == downloader.StatePaused {
+				e.downloadControlMu.Lock()
+				operatorPaused, pauseErr := e.DownloadsPaused(ctx)
+				if pauseErr == nil && !operatorPaused {
+					_, pauseErr = e.MediaStorage(ctx)
+					if pauseErr == nil {
+						pauseErr = e.downloader.SetPaused(ctx, []string{grab.TorrentHash}, false)
+					}
+				}
+				e.downloadControlMu.Unlock()
+				if pauseErr != nil {
+					errs = append(errs, fmt.Errorf("resume grab %d after NFS hold: %w", grab.ID, pauseErr))
+					continue
+				}
+			}
 			if status.ContentPath != "" && e.pathMapper != nil {
 				status.ContentPath = e.pathMapper.Local(status.ContentPath)
 			}
@@ -99,6 +123,56 @@ func (e *Engine) StatusOnce(ctx context.Context) (err error) {
 		if grabErr != nil {
 			errs = append(errs, fmt.Errorf("grab %d: %w", grab.ID, grabErr))
 		}
+	}
+	return errors.Join(errs...)
+}
+
+// Suspend only known incomplete transfers that were running when the storage
+// hold was observed. Persist the reason so recovery preserves operator pauses.
+func (e *Engine) holdTransfersForNFS(ctx context.Context, grabs []model.Grab, hold *LowDiskError) error {
+	var hashes []string
+	var errs []error
+
+	e.downloadControlMu.Lock()
+	defer e.downloadControlMu.Unlock()
+	for _, grab := range grabs {
+		if grab.Progress < 1 && grab.State != model.GrabCompleted && grab.State != model.GrabImporting {
+			hashes = append(hashes, grab.TorrentHash)
+		}
+	}
+	paused := make(map[string]bool)
+	if len(hashes) != 0 {
+		statuses, err := e.downloader.Status(ctx, hashes)
+		if err == nil {
+			hashes = hashes[:0]
+			for _, status := range statuses {
+				switch status.State {
+				case downloader.StateDownloading, downloader.StateStalled, downloader.StateQueued, downloader.StateMaintenance:
+					if status.Progress < 1 {
+						hashes = append(hashes, status.Hash)
+					}
+				}
+			}
+			if len(hashes) != 0 {
+				err = e.downloader.SetPaused(ctx, hashes, true)
+			}
+			if err == nil {
+				for _, hash := range hashes {
+					paused[strings.ToLower(hash)] = true
+				}
+			}
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("pause incomplete transfers during NFS hold: %w", err))
+		}
+	}
+	for _, grab := range grabs {
+		reason := "waiting for NFS storage: " + hold.Detail
+		if paused[strings.ToLower(grab.TorrentHash)] || strings.HasPrefix(grab.LastError, nfsPausedTransfer) {
+			reason = nfsPausedTransfer + hold.Detail
+		}
+		e.incidentFailed(store.IncidentStorage, hold.Path, hold.Detail, itemKey(grab.SubjectType, grab.SubjectID))
+		errs = append(errs, e.recordDownloadWait(ctx, grab, reason))
 	}
 	return errors.Join(errs...)
 }
@@ -245,6 +319,18 @@ func (e *Engine) completeGrab(ctx context.Context, grab model.Grab) error {
 	var subjectIDs = []int64{grab.SubjectID}
 	var imported bool
 
+	if e.mediaCheck != nil {
+		if hold := e.checkNFS(ctx, 0); hold != nil {
+			if grab.State != model.GrabImporting {
+				grab.State = model.GrabCompleted
+			}
+			if err := e.store.Grabs().Update(ctx, grab); err != nil {
+				return err
+			}
+			e.incidentFailed(store.IncidentStorage, hold.Path, hold.Detail, itemKey(grab.SubjectType, grab.SubjectID))
+			return e.recordDownloadWait(ctx, grab, "waiting for NFS storage: "+hold.Detail)
+		}
+	}
 	if grab.SubjectType == model.SubjectEpisode {
 		covered, err := e.store.Episodes().ActiveByRelease(ctx, grab.ReleaseID)
 		if err != nil {
@@ -308,7 +394,11 @@ func (e *Engine) completeGrab(ctx context.Context, grab model.Grab) error {
 			cleanup := context.WithoutCancel(ctx)
 
 			root := e.libraryRoot(grab.SubjectType)
-			if probeErr := probeLibraryRoot(root); probeErr != nil {
+			if e.mediaCheck != nil {
+				if hold := e.checkNFS(ctx, 0); hold != nil {
+					return e.recordDownloadWait(ctx, grab, "waiting for NFS storage: "+hold.Detail)
+				}
+			} else if probeErr := probeLibraryRoot(root); probeErr != nil {
 				e.incidentFailed(store.IncidentLibrary, root, probeErr.Error()+"; import failed: "+err.Error(),
 					itemKey(grab.SubjectType, grab.SubjectID))
 			}

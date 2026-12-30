@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,16 +31,60 @@ func (e *Engine) libraryRoot(subject model.SubjectType) string {
 // checkSpace verifies that the library root and the local view of the download
 // save path each have room for sizeBytes plus the reserve. A zero sizeBytes
 // checks the reserve alone. It returns nil when the release fits.
-func (e *Engine) checkSpace(sizeBytes int64, savePath, libraryRoot string) *LowDiskError {
+func (e *Engine) checkSpace(ctx context.Context, sizeBytes int64, savePath, libraryRoot string) *LowDiskError {
+	if e.mediaCheck != nil {
+		return e.checkNFS(ctx, sizeBytes)
+	}
 	return e.checkPaths(sizeBytes, e.spacePaths(savePath, libraryRoot))
 }
 
 // cycleSpaceCheck is the reserve-only check across both libraries and both
 // download save paths, run once per search cycle before any indexer query.
-func (e *Engine) cycleSpaceCheck() *LowDiskError {
+func (e *Engine) cycleSpaceCheck(ctx context.Context) *LowDiskError {
+	if e.mediaCheck != nil {
+		return e.checkNFS(ctx, 0)
+	}
 	paths := e.spacePaths(e.cfg.Downloader.SavePathTV, e.cfg.Library.TVRoot)
 	paths = append(paths, e.spacePaths(e.cfg.Downloader.SavePathMovies, e.cfg.Library.MovieRoot)...)
 	return e.checkPaths(0, paths)
+}
+
+// MediaStorage checks the NFS mount, permissions and reserve without writing
+// incident state. Setup and health use the same live probe as automation.
+func (e *Engine) MediaStorage(ctx context.Context) (uint64, error) {
+	free, err := e.mediaCheck(ctx)
+	if err != nil {
+		return 0, err
+	}
+	reserve := uint64(e.cfg.Downloader.MinFreeSpaceMB) * bytesPerMiB
+	if free < reserve {
+		return free, &LowDiskError{Reason: "low_disk_space", Path: e.cfg.Library.NFSRoot,
+			Detail: fmt.Sprintf("%s free on %s, need %s reserve", gib(free), e.cfg.Library.NFSRoot, gib(reserve))}
+	}
+	return free, nil
+}
+
+func (e *Engine) checkNFS(ctx context.Context, sizeBytes int64) *LowDiskError {
+	root := e.cfg.Library.NFSRoot
+	free, err := e.MediaStorage(ctx)
+	var hold *LowDiskError
+
+	switch {
+	case errors.As(err, &hold):
+	case err != nil:
+		hold = &LowDiskError{Reason: "storage_unavailable", Path: root, Detail: err.Error()}
+	case free-uint64(e.cfg.Downloader.MinFreeSpaceMB)*bytesPerMiB < uint64(max(sizeBytes, 0)):
+		// Record a release-specific hold without marking the whole volume
+		// unavailable to smaller releases or completed imports.
+		return &LowDiskError{Reason: "low_disk_space", Path: root,
+			Detail: fmt.Sprintf("need %s for the release plus the reserve on %s, %s free", gib(uint64(sizeBytes)), root, gib(free))}
+	}
+	if hold != nil {
+		e.incidentFailed(store.IncidentStorage, root, hold.Detail)
+		return hold
+	}
+	e.incidentHealthy(store.IncidentStorage, root)
+	return nil
 }
 
 func (e *Engine) spacePaths(savePath, libraryRoot string) []string {
@@ -117,7 +162,7 @@ func (e *Engine) holdForSpace(ctx context.Context, lock *store.ItemLock, subject
 		return err
 	}
 	e.incidentFailed(store.IncidentStorage, lowDisk.Path, lowDisk.Detail, itemKey(subject, id))
-	e.log.Warn("grab held: disk space", "subject", subject, "id", id,
+	e.log.Warn("grab held: media storage", "subject", subject, "id", id,
 		"reason", lowDisk.Reason, "detail", lowDisk.Detail, "retry_at", next.Format(time.RFC3339))
 	e.publish("state_transition", subject, id, map[string]any{"state": transition.To, "reason": lowDisk.Reason})
 	return nil

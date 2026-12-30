@@ -135,6 +135,34 @@ func TestGrabProceedsWithEnoughFreeSpace(t *testing.T) {
 	}
 }
 
+func TestNFSUnavailableBeforeSearchAndBeforeGrab(t *testing.T) {
+	fx := newSpaceFixture(t, 2048, 100<<30)
+	ctx := context.Background()
+	fx.eng.cfg.Library.NFSRoot = "/media"
+	fx.eng.mediaCheck = func(context.Context) (uint64, error) {
+		if fx.failing.Load() {
+			return 0, errors.New("NFS mount unavailable")
+		}
+		return fx.free.Load(), nil
+	}
+	fx.failing.Store(true)
+	if err := fx.eng.SearchOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fx.idx.searches.Load() != 0 {
+		t.Fatal("indexer queried with absent NFS mount")
+	}
+	fx.failing.Store(false)
+	fx.idx.onSearch = func() { fx.failing.Store(true) }
+	if err := fx.eng.SearchOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	grabs, err := fx.db.Grabs().Active(ctx)
+	if err != nil || len(grabs) != 0 || !fx.hasTransitionReason(t, "storage_unavailable") {
+		t.Fatalf("grab was not held after storage disappeared: %+v, %v", grabs, err)
+	}
+}
+
 func TestLowDiskHoldsWithoutCountingAttemptsOrFailing(t *testing.T) {
 	ctx := context.Background()
 	// 4 GiB release + 2 GiB reserve needs 6 GiB; 3 GiB passes the cycle's

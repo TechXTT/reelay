@@ -22,7 +22,27 @@ import (
 func (e *Engine) SearchOnce(ctx context.Context) error { return e.search(ctx, false) }
 func (e *Engine) RecentOnce(ctx context.Context) error { return e.search(ctx, true) }
 
+var errSearchNeedsFallback = errors.New("no acceptable primary release")
+
+type searchResult struct {
+	releases []indexer.Release
+	err      error
+}
+
+type searchQueryResults struct {
+	primary  searchResult
+	fallback func() searchResult
+}
+
+type searchIndexers struct {
+	primary  []indexer.Indexer
+	fallback []indexer.Indexer
+}
+
 func (e *Engine) search(ctx context.Context, recent bool) (err error) {
+	if e.cfg.Downloader.AutomationDisabled {
+		return nil
+	}
 	defer func() {
 		err = errors.Join(err, e.flushIncidents(context.WithoutCancel(ctx),
 			store.IncidentIndexer, store.IncidentStorage, store.IncidentDownloadClient))
@@ -50,8 +70,8 @@ func (e *Engine) search(ctx context.Context, recent bool) (err error) {
 	}
 	// Reserve-only check (size 0) of every volume a grab could write to. With
 	// a zero reserve only an unreadable volume skips the cycle.
-	if lowDisk := e.cycleSpaceCheck(); lowDisk != nil {
-		e.log.Warn("search cycle skipped: disk space", "reason", lowDisk.Reason, "detail", lowDisk.Detail)
+	if lowDisk := e.cycleSpaceCheck(ctx); lowDisk != nil {
+		e.log.Warn("search cycle skipped: media storage", "reason", lowDisk.Reason, "detail", lowDisk.Detail)
 		items := make([]string, len(targets))
 		for i, target := range targets {
 			items[i] = itemKey(target.subject, target.id)
@@ -65,19 +85,40 @@ func (e *Engine) search(ctx context.Context, recent bool) (err error) {
 		groups[key] = append(groups[key], target)
 	}
 
-	var recentReleases []indexer.Release
-	var recentErr error
+	var sources searchIndexers
+	var feed *searchQueryResults
 
+	fallbackNames := make(map[string]bool)
+	for _, cfg := range e.cfg.Indexers {
+		fallbackNames[cfg.Name] = cfg.Fallback
+	}
+	for _, client := range e.indexers {
+		if fallbackNames[client.Name()] {
+			sources.fallback = append(sources.fallback, client)
+		} else {
+			sources.primary = append(sources.primary, client)
+		}
+	}
+	if len(sources.primary) == 0 {
+		sources.primary, sources.fallback = sources.fallback, nil
+	}
 	if recent {
-		recentReleases, recentErr = e.queryIndexers(ctx, indexer.Query{
+		feed = e.querySearchSources(ctx, sources, indexer.Query{
 			Recent: true, Categories: indexer.VideoCategories(),
 		})
-		if errors.Is(recentErr, indexer.ErrUnsupported) {
+		if feed.fallback != nil && errors.Is(feed.primary.err, indexer.ErrUnsupported) {
+			feed.primary = feed.fallback()
+			feed.fallback = nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(feed.primary.err, indexer.ErrUnsupported) {
 			e.log.Info("recent indexer query unsupported; loop disabled for this run")
 			return nil
 		}
-		if len(recentReleases) == 0 && recentErr != nil {
-			return recentErr
+		if len(sources.fallback) == 0 && len(feed.primary.releases) == 0 && feed.primary.err != nil {
+			return feed.primary.err
 		}
 	}
 
@@ -90,7 +131,7 @@ func (e *Engine) search(ctx context.Context, recent bool) (err error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			*slot = e.searchGroup(ctx, group, recent, recentReleases, recentErr)
+			*slot = e.searchGroup(ctx, group, sources, feed)
 		}()
 	}
 	wg.Wait()
@@ -100,51 +141,83 @@ func (e *Engine) search(ctx context.Context, recent bool) (err error) {
 // searchGroup evaluates targets that share one indexer query. A recent run
 // reuses the feed already fetched; otherwise the group queries once with the
 // loosest seeder floor among its profiles.
-func (e *Engine) searchGroup(ctx context.Context, group []searchTarget, recent bool,
-	recentReleases []indexer.Release, recentErr error) error {
+func (e *Engine) searchGroup(ctx context.Context, group []searchTarget, sources searchIndexers,
+	results *searchQueryResults) error {
 	select {
 	case e.searchSem <- struct{}{}:
 		defer func() { <-e.searchSem }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	releases := recentReleases
-	queryErr := recentErr
-	if !recent {
+	if results == nil {
 		minSeeders := group[0].profile.MinSeeders
 		for _, target := range group[1:] {
 			minSeeders = min(minSeeders, target.profile.MinSeeders)
 		}
-		releases, queryErr = e.queryIndexers(ctx, indexer.Query{
+		results = e.querySearchSources(ctx, sources, indexer.Query{
 			Term: targetQuery(group[0]), Categories: targetCategories(group[0]),
 			MinSeeders: minSeeders,
 		})
 	}
 	var errs []error
 	for _, target := range group {
-		if err := e.processSearchTarget(ctx, target, releases, queryErr); err != nil && !errors.Is(err, store.ErrLocked) {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+		err := e.processSearchTarget(ctx, target, results.primary, nil, results.fallback != nil)
+		if errors.Is(err, errSearchNeedsFallback) {
+			// processSearchTarget has released its item lock before we query.
+			secondary := results.fallback()
+			if ctx.Err() != nil {
+				return errors.Join(append(errs, ctx.Err())...)
+			}
+			err = e.processSearchTarget(ctx, target, results.primary, &secondary, false)
+		}
+		if err != nil && !errors.Is(err, store.ErrLocked) {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (e *Engine) queryIndexers(ctx context.Context, query indexer.Query) ([]indexer.Release, error) {
+func (e *Engine) querySearchSources(ctx context.Context, sources searchIndexers, query indexer.Query) *searchQueryResults {
+	var results searchQueryResults
+
+	results.primary.releases, results.primary.err = e.queryIndexers(ctx, sources.primary, query)
+	if len(sources.fallback) > 0 {
+		results.fallback = sync.OnceValue(func() searchResult {
+			releases, err := e.queryIndexers(ctx, sources.fallback, query)
+			return searchResult{releases: releases, err: err}
+		})
+	}
+	return &results
+}
+
+func (e *Engine) queryIndexers(ctx context.Context, clients []indexer.Indexer, query indexer.Query) ([]indexer.Release, error) {
 	var out []indexer.Release
 	var errs []error
 
-	if len(e.indexers) == 0 {
+	if len(clients) == 0 {
 		return nil, errors.New("no search indexers are configured")
 	}
 	unsupported := 0
-	for _, client := range e.indexers {
+	for _, client := range clients {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err := client.Healthy(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			err = fmt.Errorf("%s unhealthy: %w", client.Name(), err)
 			errs = append(errs, err)
 			e.incidentFailed(store.IncidentIndexer, client.Name(), err.Error())
 			continue
 		}
 		values, err := client.Search(ctx, query)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if errors.Is(err, indexer.ErrUnsupported) {
 			unsupported++
 			continue
@@ -152,15 +225,13 @@ func (e *Engine) queryIndexers(ctx context.Context, query indexer.Query) ([]inde
 		if err != nil {
 			err = fmt.Errorf("%s search: %w", client.Name(), err)
 			errs = append(errs, err)
-			if ctx.Err() == nil {
-				e.incidentFailed(store.IncidentIndexer, client.Name(), err.Error())
-			}
+			e.incidentFailed(store.IncidentIndexer, client.Name(), err.Error())
 			continue
 		}
 		e.incidentHealthy(store.IncidentIndexer, client.Name())
 		out = append(out, values...)
 	}
-	if unsupported == len(e.indexers) {
+	if unsupported == len(clients) {
 		return nil, indexer.ErrUnsupported
 	}
 	return out, errors.Join(errs...)
@@ -173,6 +244,12 @@ func (e *Engine) queryIndexers(ctx context.Context, query indexer.Query) ([]inde
 // now: it resolves once all of them beneath it have room, instead of staying
 // tied to the ancestor's own free space.
 func (e *Engine) recheckStorageIncidents(ctx context.Context) error {
+	if e.mediaCheck != nil {
+		if e.incidentOpen(store.IncidentStorage, e.cfg.Library.NFSRoot) {
+			e.checkNFS(ctx, 0)
+		}
+		return nil
+	}
 	var current = e.spacePaths(e.cfg.Downloader.SavePathTV, e.cfg.Library.TVRoot)
 
 	current = append(current, e.spacePaths(e.cfg.Downloader.SavePathMovies, e.cfg.Library.MovieRoot)...)
@@ -256,7 +333,13 @@ func (e *Engine) probeIndexer(ctx context.Context, client indexer.Indexer) {
 	}
 }
 
-func (e *Engine) processSearchTarget(ctx context.Context, target searchTarget, releases []indexer.Release, queryErr error) error {
+func (e *Engine) processSearchTarget(ctx context.Context, target searchTarget, primary searchResult,
+	secondary *searchResult, canFallback bool) error {
+	var releases = primary.releases
+	var queryErr = primary.err
+	var result scoring.Result
+	var decisionErr error
+
 	lock, err := e.store.Locks().Acquire(ctx, target.subject, target.id, "engine-search", 5*time.Minute)
 	if err != nil {
 		if errors.Is(err, store.ErrLocked) {
@@ -280,22 +363,57 @@ func (e *Engine) processSearchTarget(ctx context.Context, target searchTarget, r
 		if episode.State != model.StateWanted {
 			return nil
 		}
+	} else if canFallback || secondary != nil {
+		movie, err := e.store.Movies().Get(ctx, target.id)
+		if err != nil {
+			return e.searchFailed(err)
+		}
+		if movie.State != model.StateWanted {
+			return nil
+		}
+	}
+
+	if secondary != nil {
+		switch {
+		case errors.Is(queryErr, indexer.ErrUnsupported):
+			queryErr = secondary.err
+		case !errors.Is(secondary.err, indexer.ErrUnsupported):
+			queryErr = errors.Join(queryErr, secondary.err)
+		}
+	}
+	if len(releases) > 0 || (secondary != nil && len(secondary.releases) > 0) || queryErr == nil {
+		var blacklist map[string]bool
+
+		blacklist, decisionErr = e.store.Decisions().BlacklistFor(ctx, target.subject, target.id)
+		if decisionErr == nil {
+			input := scoring.Input{Releases: releases, Want: &target.want,
+				Profile: target.profile, Weights: e.cfg.Scoring, Now: e.clock.Now().UTC(),
+				Blacklist: blacklist, Imported: target.imported, RuntimeMinutes: target.runtime}
+			result = scoring.Evaluate(input)
+			if result.Best() == nil && secondary != nil && len(secondary.releases) > 0 {
+				releases = slices.Concat(releases, secondary.releases)
+				input.Releases = releases
+				result = scoring.Evaluate(input)
+			}
+		}
+	}
+	if canFallback && decisionErr == nil && result.Best() == nil {
+		return errSearchNeedsFallback
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if _, err := e.store.Transitions().TransitionLocked(ctx, lock, model.StateSearching,
 		"search_started", fmt.Sprintf("candidates=%d", len(releases))); err != nil {
 		return e.searchFailed(err)
 	}
 
+	if decisionErr != nil {
+		return e.retrySearch(ctx, lock, target, "decision_error", decisionErr.Error())
+	}
 	if len(releases) == 0 && queryErr != nil {
 		return e.retrySearch(ctx, lock, target, "indexer_unavailable", "indexer search incomplete: "+queryErr.Error())
 	}
-	blacklist, err := e.store.Decisions().BlacklistFor(ctx, target.subject, target.id)
-	if err != nil {
-		return e.retrySearch(ctx, lock, target, "decision_error", err.Error())
-	}
-	result := scoring.Evaluate(scoring.Input{Releases: releases, Want: &target.want,
-		Profile: target.profile, Weights: e.cfg.Scoring, Now: e.clock.Now().UTC(),
-		Blacklist: blacklist, Imported: target.imported, RuntimeMinutes: target.runtime})
 	if err := e.persistCandidates(ctx, target, result); err != nil {
 		return e.retrySearch(ctx, lock, target, "candidate_store_error", err.Error())
 	}
@@ -325,17 +443,17 @@ func (e *Engine) processSearchTarget(ctx context.Context, target searchTarget, r
 		defer releaseItemLocks(packLocks)
 		locks = append(locks, packLocks...)
 	}
-	if lowDisk := e.checkSpace(best.Release.SizeBytes, target.savePath, e.libraryRoot(target.subject)); lowDisk != nil {
+	request, err := e.addRequestFor(ctx, best.Release.Indexer, best.Release.Magnet, best.Release.DownloadURL)
+	if err != nil {
+		e.metrics.grabAddFailures.Inc()
+		return e.retrySearch(ctx, lock, target, "grab_failed", err.Error())
+	}
+	if lowDisk := e.checkSpace(ctx, best.Release.SizeBytes, target.savePath, e.libraryRoot(target.subject)); lowDisk != nil {
 		if err := e.holdForSpace(ctx, lock, target.subject, target.id, lowDisk); err != nil {
 			return e.searchFailed(err)
 		}
 		e.metrics.searchOutcomes.Inc("held")
 		return nil
-	}
-	request, err := e.addRequestFor(ctx, best.Release.Indexer, best.Release.Magnet, best.Release.DownloadURL)
-	if err != nil {
-		e.metrics.grabAddFailures.Inc()
-		return e.retrySearch(ctx, lock, target, "grab_failed", err.Error())
 	}
 	request.Category, request.SavePath, request.Paused = target.category, target.savePath, e.cfg.Downloader.AddPaused
 	hash, err := e.addDownload(ctx, request)

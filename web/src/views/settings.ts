@@ -9,7 +9,7 @@ function connectionRows(settings: SettingsResponse) {
   return [
     ["HTTP server", `${esc(settings.server.bind)}:${esc(settings.server.port)}`, settings.server.auth_enabled ? "Token enabled" : "Loopback"],
     ["Download client", esc(settings.downloader.url), esc(settings.downloader.type)],
-    ...(settings.indexers ?? []).map(indexer => [esc(indexer.name), esc(indexer.base_url), indexer.enabled ? "Enabled" : "Disabled"])
+    ...(settings.indexers ?? []).map(indexer => [esc(indexer.name), esc(indexer.base_url), !indexer.enabled ? "Disabled" : indexer.fallback ? "Fallback" : "Primary"])
   ];
 }
 

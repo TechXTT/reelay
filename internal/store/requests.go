@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TechXTT/reelay/internal/langcode"
 	"github.com/TechXTT/reelay/internal/model"
 )
 
@@ -311,6 +312,7 @@ SELECT
    SELECT 1 FROM jellyfin_user_libraries l JOIN jellyfin_user_items v ON v.server_id=l.server_id AND v.user_id=l.user_id AND v.sync_token=l.sync_token
    WHERE l.server_id=mr.server_id AND l.user_id=mr.user_id AND v.item_id=linked.item_id))
  THEN COALESCE(sc.status,'unknown') ELSE '' END,
+ COALESCE(sc.subtitle_languages,'[]'),
  CASE WHEN mr.cancelled_at IS NOT NULL THEN 0
       WHEN mr.media_type='movie' THEN EXISTS(SELECT 1 FROM grabs g WHERE `+recoverableMovieImport+`)
       WHEN sr.status='following' THEN COALESCE(e.can_retry_import,0)
@@ -354,7 +356,7 @@ ORDER BY mr.requested_at DESC,mr.id DESC`, serverID, userID, attention, model.Me
 
 func scanListedRequest(row scanner) (model.MediaRequest, error) {
 	var value model.MediaRequest
-	var requested, seasons string
+	var requested, seasons, languages string
 	var next, cancelled sql.NullString
 	var available int
 	var downloadWait int
@@ -362,7 +364,7 @@ func scanListedRequest(row scanner) (model.MediaRequest, error) {
 	var waitedAt sql.NullString
 
 	if err := row.Scan(append(requestIdentityTargets(&value, &requested), &value.State, &value.Progress, &value.LastError,
-		&downloadWait, &next, &available, &value.ImportedEpisodes, &value.TotalEpisodes, &cancelled, &seasons, &value.JellyfinItemID, &value.SubtitleCoverage, &value.CanRetryImport,
+		&downloadWait, &next, &available, &value.ImportedEpisodes, &value.TotalEpisodes, &cancelled, &seasons, &value.JellyfinItemID, &value.SubtitleCoverage, &languages, &value.CanRetryImport,
 		&value.ReadySeason, &value.ReadyEpisode, &searchHold, &waitedAt)...); err != nil {
 		return value, err
 	}
@@ -370,6 +372,13 @@ func scanListedRequest(row scanner) (model.MediaRequest, error) {
 		return value, err
 	}
 	var err error
+	// Listed only once the viewer can see the title, like the coverage itself.
+	if value.SubtitleCoverage == SubtitlePresent {
+		if err = decodeJSON(languages, &value.SubtitleLanguages); err != nil {
+			return value, err
+		}
+		value.SubtitleLanguages = langcode.NormalizeAll(value.SubtitleLanguages)
+	}
 	value.NextSearchAt, err = scanNullTime(next)
 	if err != nil {
 		return value, err

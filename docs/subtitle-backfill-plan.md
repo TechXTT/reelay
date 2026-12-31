@@ -1,5 +1,7 @@
 # Plan for downloading missing subtitles
 
+> **Superseded in v0.2.1:** the zero-track rule below was the first delivery. Coverage and downloads are now tracked per language: a title is eligible for every language it has no track in, whatever other subtitles it has. A forced-only track still counts as its language, and a track without a language counts as none.
+
 ## First delivery
 
 Offer an operator a preview of movies and individual episodes that have no selectable subtitle track. Let the operator choose a target language and download a small batch through Jellyfin. Apply the same policy to new imports once Jellyfin has indexed the actual file. Subtitle work should never delay import, playback, or a ready notification.

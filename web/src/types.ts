@@ -266,6 +266,7 @@ export interface MediaRequest {
   seasons: number[] | null;
   jellyfin_url: string;
   subtitle_coverage?: "present" | "missing" | "unknown";
+  subtitle_languages?: string[];
   ready_season?: number;
   ready_episode?: number;
   trial?: Trial;
@@ -468,6 +469,8 @@ export interface SubtitleLibrary {
 
 export interface SubtitleOverview {
   server_id: string;
+  // The normalized language the coverage counts are about; empty means any subtitles.
+  language: string;
   servers: string[];
   audit: { completed_at: string; audit_library?: string; last_full_audit_at?: string; providers: string[]; libraries: SubtitleLibrary[] } | null;
   audit_requested: boolean;
@@ -487,6 +490,18 @@ export interface SubtitleJobState {
   outcome: string;
 }
 
+export type SubtitleLanguageStateName = "available" | "missing" | "requested" | "downloading" | "failed" | "unknown";
+
+export interface SubtitleLanguageState {
+  language: string;
+  state: SubtitleLanguageStateName;
+  requestable: boolean;
+  retryable: boolean;
+  job_id?: number;
+  job_state?: SubtitleJobStateName;
+  outcome?: string;
+}
+
 export interface SubtitleCoverageRow {
   server_id: string;
   media_source_id: string;
@@ -503,6 +518,7 @@ export interface SubtitleCoverageRow {
   subtitle_languages: string[];
   checked_at: string;
   jobs: SubtitleJobState[];
+  languages: SubtitleLanguageState[];
   jellyfin_url?: string;
 }
 

@@ -30,6 +30,10 @@ jobs:
         working-directory: web
         run: npm ci && npm run build
 
+      - name: web test
+        working-directory: web
+        run: npm test
+
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"

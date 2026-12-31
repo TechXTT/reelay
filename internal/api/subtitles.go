@@ -4,10 +4,10 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
+	"github.com/TechXTT/reelay/internal/langcode"
 	"github.com/TechXTT/reelay/internal/store"
 )
 
@@ -16,9 +16,24 @@ const (
 	subtitleListMaxLimit     = 500
 )
 
-// Jellyfin's subtitle providers take ISO 639-2 three-letter codes, the same
-// codes a library's "download languages" setting stores.
-var subtitleLanguagePattern = regexp.MustCompile(`^[a-z]{3}$`)
+// requestedLanguage normalizes a language the operator asked for, so that en
+// and eng are one request.
+func requestedLanguage(value string) (string, error) {
+	language, ok := langcode.Requestable(value)
+	if !ok {
+		return "", BadRequest("language must be an ISO 639 code such as eng or en")
+	}
+	return language, nil
+}
+
+// languageParam reads the optional language query parameter.
+func languageParam(r *http.Request) (string, error) {
+	value := r.URL.Query().Get("language")
+	if value == "" {
+		return "", nil
+	}
+	return requestedLanguage(value)
+}
 
 type subtitleCoverageRequest struct {
 	ServerID string `json:"server_id"`
@@ -170,7 +185,11 @@ func (s *Server) handleSubtitleResults(w http.ResponseWriter, r *http.Request) e
 
 // handleSubtitles summarizes subtitle coverage and download work for a server.
 func (s *Server) handleSubtitles(w http.ResponseWriter, r *http.Request) error {
-	overview, err := s.store.Subtitles().Overview(r.Context(), r.URL.Query().Get("server_id"))
+	language, err := languageParam(r)
+	if err != nil {
+		return err
+	}
+	overview, err := s.store.Subtitles().Overview(r.Context(), r.URL.Query().Get("server_id"), language)
 	if err != nil {
 		return err
 	}
@@ -191,6 +210,9 @@ func (s *Server) handleSubtitleCoverageList(w http.ResponseWriter, r *http.Reque
 	}
 	if filter.MediaType != "" && filter.MediaType != "movie" && filter.MediaType != "episode" {
 		return BadRequest("media_type must be movie or episode")
+	}
+	if filter.Language, err = languageParam(r); err != nil {
+		return err
 	}
 	if filter.Limit, err = pageParam(r, "limit", subtitleListDefaultLimit, subtitleListMaxLimit); err != nil {
 		return err
@@ -252,7 +274,7 @@ func (s *Server) handleSubtitleAudit(w http.ResponseWriter, r *http.Request) err
 }
 
 // handleSubtitleFollow sets or clears the language queued for new media that
-// Jellyfin probes without any subtitles.
+// Jellyfin probes without a track in it.
 func (s *Server) handleSubtitleFollow(w http.ResponseWriter, r *http.Request) error {
 	req, err := decodeJSON[subtitleFollowRequest](r)
 	if err != nil {
@@ -261,8 +283,10 @@ func (s *Server) handleSubtitleFollow(w http.ResponseWriter, r *http.Request) er
 	if err = requireServerID(req.ServerID); err != nil {
 		return err
 	}
-	if req.Language != "" && !subtitleLanguagePattern.MatchString(req.Language) {
-		return BadRequest("language must be a lowercase ISO 639-2 code such as eng, or empty to stop following")
+	if req.Language != "" {
+		if req.Language, err = requestedLanguage(req.Language); err != nil {
+			return err
+		}
 	}
 	if err = s.store.Subtitles().SetFollow(r.Context(), req.ServerID, req.Language); err != nil {
 		return err
@@ -270,8 +294,8 @@ func (s *Server) handleSubtitleFollow(w http.ResponseWriter, r *http.Request) er
 	return reply(w, r, http.StatusOK, map[string]any{"follow_language": req.Language})
 }
 
-// handleSubtitleBatch queues a bounded batch of downloads for sources that
-// currently have no subtitles.
+// handleSubtitleBatch queues a bounded batch of downloads for sources without
+// a track in the requested language. Tracks in other languages do not matter.
 func (s *Server) handleSubtitleBatch(w http.ResponseWriter, r *http.Request) error {
 	req, err := decodeJSON[subtitleBatchRequest](r)
 	if err != nil {
@@ -280,8 +304,8 @@ func (s *Server) handleSubtitleBatch(w http.ResponseWriter, r *http.Request) err
 	if err = requireServerID(req.ServerID); err != nil {
 		return err
 	}
-	if !subtitleLanguagePattern.MatchString(req.Language) {
-		return BadRequest("language must be a lowercase ISO 639-2 code such as eng")
+	if req.Language, err = requestedLanguage(req.Language); err != nil {
+		return err
 	}
 	if req.Limit < 1 || req.Limit > store.SubtitleBatchLimit || len(req.MediaSourceIDs) > store.SubtitleBatchLimit {
 		return BadRequest("a batch takes a limit and at most %d media sources", store.SubtitleBatchLimit)
@@ -294,7 +318,7 @@ func (s *Server) handleSubtitleBatch(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	return reply(w, r, http.StatusOK, map[string]any{"queued": queued})
+	return reply(w, r, http.StatusOK, map[string]any{"queued": queued, "language": req.Language})
 }
 
 // handleSubtitleJobAction retries, cancels, or picks a candidate for one job.

@@ -46,10 +46,12 @@ TrueNAS NFS, a separate Jellyfin LXC, and a reversible migration from Windows.
 16. Per-viewer readiness: requested episodes and movies count as ready once the
     plugin confirms the viewer can see them, and service-wide problems appear as
     one operator incident and as plain waiting messages on each request.
-17. A Subtitles view that audits which movies and episodes have no subtitle
-    track and downloads a chosen language in small batches through the
-    providers configured in Jellyfin, optionally following new media. It
-    requires Jellyfin plugin v0.1.7 or later.
+17. A Subtitles view that audits which subtitle languages each movie and episode
+    has, embedded or external, and downloads any missing language in small
+    batches through the providers configured in Jellyfin, optionally following
+    new media. Each language has its own state and retry, whatever other
+    subtitles exist. Requesting a language for a title that already has
+    subtitles requires Jellyfin plugin v0.2.1 or later.
 
 In Discover, select a Jellyfin user, switch to Series, and choose **Try 1 episode**,
 **Try 3 episodes**, or **Try first season** before requesting a title. Trials start

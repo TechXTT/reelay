@@ -1,33 +1,13 @@
 import { api, esc } from "../api.ts";
 import { session, subtitleBatchLimit, subtitleLanguageKey, subtitlesPageSize } from "../session.ts";
+import { languageName, languageState, languageStates, outcomeText, requestableIDs } from "../subtitle-languages.ts";
 import type { SubtitleCount, SubtitleCoverageRow, SubtitleJob, SubtitleJobStateName, SubtitleOverview, SubtitlePage } from "../types.ts";
 import { bindAll, content, date, jsonRequest, openDialog, pick, runControl, showError, showToast, state, table } from "../ui.ts";
 
-const languagePattern = /^[a-z]{3}$/;
+const languagePattern = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/;
 const retryable: SubtitleJobStateName[] = ["failed", "no_match", "needs_review", "stale", "cancelled", "covered"];
 const cancellable: SubtitleJobStateName[] = ["queued", "running", "waiting", "needs_review", "failed", "no_match"];
 let viewGeneration = 0;
-
-// Plain-language explanations of the outcome codes the plugin and store record.
-const outcomeText: Record<string, string> = {
-  downloaded: "Downloaded; waiting for Jellyfin to list the track",
-  confirmed: "Jellyfin lists the new track",
-  covered: "Subtitles were already present",
-  subtitles_present: "Subtitles were already present",
-  file_replaced: "The file was replaced; it is inspected again",
-  source_removed: "The file is no longer in Jellyfin",
-  stale: "The file changed or is not probed yet",
-  no_match: "No matching subtitles returned by the provider",
-  weak_match: "Only weak matches; choose one or cancel",
-  no_provider: "No enabled subtitle provider for this item",
-  rate_limited: "Provider limit reached; downloads are paused",
-  failed: "Download failed",
-  not_visible: "Waiting for Jellyfin to list the track",
-  track_not_listed: "Jellyfin never listed the downloaded track",
-  lease_expired: "Interrupted; checking whether the download finished before trying again",
-  unsupported_plugin: "The Jellyfin plugin no longer reports subtitle coverage",
-  cancelled: "Cancelled"
-};
 
 function episodeCode(season: number | null, episode: number | null) {
   return `S${String(season ?? 0).padStart(2, "0")}E${String(episode ?? 0).padStart(2, "0")}`;
@@ -47,7 +27,7 @@ function summary(overview: SubtitleOverview) {
     String(count(overview.coverage, "present", mediaType)), String(count(overview.coverage, "missing", mediaType)), String(count(overview.coverage, "unknown", mediaType))]);
   const jobStates: SubtitleJobStateName[] = ["queued", "running", "waiting", "confirmed", "no_match", "needs_review", "failed", "covered", "stale", "cancelled"];
   const jobRows = jobStates.filter(name => count(overview.jobs, name) > 0).map(name => [state(name), String(count(overview.jobs, name))]);
-  return `<div class="subtitle-summary"><section><h2>Server coverage</h2>${table(["", "With subtitles", "Without", "Not probed"], coverageRows)}</section>
+  return `<div class="subtitle-summary"><section><h2>Server coverage</h2>${table(["", `With ${esc(languageName(overview.language))}`, `Missing ${esc(languageName(overview.language))}`, "Not probed"], coverageRows)}</section>
     <section><h2>Downloads</h2>${table(["State", "Count"], jobRows)}</section></div>`;
 }
 
@@ -65,20 +45,16 @@ function notices(overview: SubtitleOverview) {
   return notes.map(note => `<p class="upgrade-note">${esc(note)}</p>`).join("");
 }
 
-function jobBadges(row: SubtitleCoverageRow) {
-  return row.jobs.map(job => `${state(job.state)}<small>${esc(job.language)}</small>`).join(" ");
-}
-
-function coverageRow(row: SubtitleCoverageRow) {
-  const selectable = row.status === "missing";
+function coverageRow(row: SubtitleCoverageRow, language: string) {
+  const asked = languageState(row, language);
   return `<article class="upgrade-row subtitle-row">
-      <div class="collection-title">${selectable ? `<label><input type="checkbox" class="subtitle-select" value="${esc(row.media_source_id)}" 
+      <div class="collection-title">${asked?.requestable ? `<label><input type="checkbox" class="subtitle-select" value="${esc(row.media_source_id)}" 
         aria-label="Select ${esc(itemLabel(row))}"> <strong>${esc(itemLabel(row))}</strong></label>` : `<strong>${esc(itemLabel(row))}</strong>`}
         <small>${esc(row.library || row.media_type)}${row.year ? ` · ${row.year}` : ""}</small></div>
-      <div class="collection-field"><span>Subtitles</span><strong>${row.subtitle_languages.length ? esc(row.subtitle_languages.join(", ")) : row.status === "unknown" ? "Not probed" : row.status === "present" ? "Language unknown" : "None"}</strong></div>
+      <div class="collection-field subtitle-languages"><span>Languages</span>${languageStates(row)}</div>
       <div class="collection-field"><span>Checked</span><strong>${esc(date(row.checked_at))}</strong></div>
-      <div class="collection-field"><span>Downloads</span>${row.jobs.length ? jobBadges(row) : "<strong>None</strong>"}</div>
-      <div class="row-actions">${row.jellyfin_url ? `<a class="command compact" href="${esc(row.jellyfin_url)}" target="_blank" rel="noopener">Open in Jellyfin</a>` : ""}</div></article>`;
+      <div class="row-actions">${asked?.requestable && !asked.retryable ? `<button class="command compact subtitle-request" data-source="${esc(row.media_source_id)}">Request ${esc(languageName(language))}</button>` : ""}
+        ${row.jellyfin_url ? `<a class="command compact" href="${esc(row.jellyfin_url)}" target="_blank" rel="noopener">Open in Jellyfin</a>` : ""}</div></article>`;
 }
 
 function jobRow(job: SubtitleJob) {
@@ -90,7 +66,7 @@ function jobRow(job: SubtitleJob) {
   ].join("");
   const next = job.next_attempt_at ? `Next ${esc(date(job.next_attempt_at))}` : "Nothing scheduled";
   return `<article class="upgrade-row subtitle-row">
-      <div class="collection-title"><strong>${esc(title)}</strong><small>${esc(job.language)} · ${job.origin === "import" ? "new media" : "backfill"}${job.provider ? ` · ${esc(job.provider)}` : ""}</small></div>
+      <div class="collection-title"><strong>${esc(title)}</strong><small>${esc(languageName(job.language))} · ${job.origin === "import" ? "new media" : "backfill"}${job.provider ? ` · ${esc(job.provider)}` : ""}</small></div>
       <div class="collection-field"><span>State</span>${state(job.state)}<small>${esc(outcomeText[job.outcome] ?? job.outcome)}</small></div>
       <div class="collection-field"><span>Attempts</span><strong>${job.attempts}</strong><small>${next}</small></div>
       <div class="collection-field"><span>Updated</span><strong>${esc(date(job.updated_at))}</strong></div>
@@ -107,7 +83,7 @@ function chooseCandidate(job: SubtitleJob, reload: () => Promise<void>) {
     String(candidate.downloads),
     `<button class="command compact subtitle-choose" data-subtitle="${esc(candidate.id)}">Download</button>`
   ]);
-  const dialog = openDialog(`<header><h2>Choose subtitles</h2><p>${esc(itemLabel({ ...job, media_type: job.media_type || "movie" }))} · ${esc(job.language)}</p>
+  const dialog = openDialog(`<header><h2>Choose subtitles</h2><p>${esc(itemLabel({ ...job, media_type: job.media_type || "movie" }))} · ${esc(languageName(job.language))}</p>
     <button class="command compact" id="subtitle-dialog-close">Close</button></header>
     <p class="upgrade-note">Check the release name, file match and track type before choosing a subtitle.</p>
     ${table(["Release", "Provider", "Match", "Downloads", ""], rows)}`, "#subtitle-dialog-close");
@@ -122,10 +98,11 @@ function chooseCandidate(job: SubtitleJob, reload: () => Promise<void>) {
 
 function tabs(overview: SubtitleOverview) {
   const jobsTotal = overview.jobs.reduce((sum, entry) => sum + entry.count, 0);
+  const name = languageName(overview.language);
   const options = [
-    ["missing", `Without subtitles (${count(overview.coverage, "missing")})`],
+    ["missing", `Missing ${name} (${count(overview.coverage, "missing")})`],
     ["unknown", `Not probed (${count(overview.coverage, "unknown")})`],
-    ["present", `With subtitles (${count(overview.coverage, "present")})`],
+    ["present", `With ${name} (${count(overview.coverage, "present")})`],
     ["jobs", `Downloads (${jobsTotal})`]
   ];
   return `<div class="segmented subtitle-tabs" role="radiogroup" aria-label="Subtitle list">${options.map(([value, label]) => `<label>
@@ -137,35 +114,36 @@ function controls(overview: SubtitleOverview) {
   return `<div class="subtitle-controls">
     ${overview.servers.length > 1 ? `<label class="collection-field"><span>Jellyfin server</span><select id="subtitle-server">${overview.servers.map(id =>
       `<option value="${esc(id)}" ${id === overview.server_id ? "selected" : ""}>${esc(id)}</option>`).join("")}</select></label>` : ""}
-    <label class="collection-field"><span>Language (ISO 639-2)</span><input id="subtitle-language" value="${esc(session.subtitleLanguage)}" maxlength="3"
-      autocapitalize="none" spellcheck="false" pattern="[a-z]{3}" placeholder="eng"></label>
+    <label class="collection-field"><span>Language code</span><input id="subtitle-language" value="${esc(overview.language)}" maxlength="12"
+      autocapitalize="none" spellcheck="false" placeholder="eng"></label>
     <button class="command" id="subtitle-batch" disabled ${session.subtitleTab === "missing" ? "" : "hidden"}>Download subtitles</button>
     <button class="command" id="subtitle-audit" ${overview.audit_requested ? "disabled" : ""}>${overview.audit_requested ? "Audit requested" : session.subtitleLibrary ? `Audit ${esc(session.subtitleLibrary)} now` : "Audit all libraries now"}</button>
-    <button class="command" id="subtitle-follow">${follow ? `Stop following new media (${esc(follow)})` : "Follow new media in this language"}</button></div>`;
+    <button class="command" id="subtitle-follow">${follow ? `Stop following new media (${esc(languageName(follow))})` : `Follow new media in ${esc(languageName(overview.language))}`}</button></div>`;
 }
 
-async function listBody(serverID: string, offset: number) {
+async function listBody(serverID: string, language: string, offset: number) {
   if (session.subtitleTab === "jobs") {
     const page = await api<SubtitlePage<SubtitleJob>>(`/api/v1/subtitles/jobs?server_id=${encodeURIComponent(serverID)}&limit=${subtitlesPageSize}&offset=${offset}`);
     return { total: page.total, rows: [] as SubtitleCoverageRow[], hasMore: page.has_more, jobs: page.items, html: page.items.length ? page.items.map(jobRow).join("") : `<div class="empty">No subtitle downloads yet.</div>` };
   }
   const mediaType = session.subtitleMediaType ? `&media_type=${session.subtitleMediaType}` : "";
-  const page = await api<SubtitlePage<SubtitleCoverageRow>>(`/api/v1/subtitles/coverage?server_id=${encodeURIComponent(serverID)}&status=${session.subtitleTab}&library=${encodeURIComponent(session.subtitleLibrary)}${mediaType}&limit=${subtitlesPageSize}&offset=${offset}`);
-  return { total: page.total, rows: page.items, hasMore: page.has_more, jobs: [] as SubtitleJob[], html: page.items.length ? page.items.map(coverageRow).join("") : `<div class="empty">Nothing in this list.</div>` };
+  const page = await api<SubtitlePage<SubtitleCoverageRow>>(`/api/v1/subtitles/coverage?server_id=${encodeURIComponent(serverID)}&language=${encodeURIComponent(language)}&status=${session.subtitleTab}&library=${encodeURIComponent(session.subtitleLibrary)}${mediaType}&limit=${subtitlesPageSize}&offset=${offset}`);
+  return { total: page.total, rows: page.items, hasMore: page.has_more, jobs: [] as SubtitleJob[], html: page.items.length ? page.items.map(row => coverageRow(row, language)).join("") : `<div class="empty">Nothing in this list.</div>` };
 }
 
 export async function subtitlesView() {
   const generation = ++viewGeneration;
   const current = () => session.current === "subtitles" && generation === viewGeneration;
-  const overview = await api<SubtitleOverview>(`/api/v1/subtitles${session.subtitleServer ? `?server_id=${encodeURIComponent(session.subtitleServer)}` : ""}`);
+  const overview = await api<SubtitleOverview>(`/api/v1/subtitles?server_id=${encodeURIComponent(session.subtitleServer)}&language=${encodeURIComponent(session.subtitleLanguage)}`);
   if (!current()) return;
   if (!overview.server_id) {
     content(`<div class="page-head"><div><h1>Subtitles</h1><p>No Jellyfin server has synchronized with Reelay yet.</p></div></div>`);
     return;
   }
   session.subtitleServer = overview.server_id;
+  session.subtitleLanguage = overview.language;
   const offset = session.subtitleOffset;
-  const { total, rows, hasMore, jobs, html } = await listBody(overview.server_id, offset);
+  const { total, rows, hasMore, jobs, html } = await listBody(overview.server_id, overview.language, offset);
   if (!current()) return;
   const audit = overview.audit
     ? `Coverage reported ${date(overview.audit.completed_at)} · providers: ${overview.audit.providers.length ? overview.audit.providers.join(", ") : "none"}`
@@ -174,7 +152,7 @@ export async function subtitlesView() {
   const libraryNames = new Set((overview.audit?.libraries ?? []).map(entry => entry.name));
   if (library) libraryNames.add(library);
   const mediaType = session.subtitleMediaType;
-  const node = content(`<div class="page-head"><div><h1>Subtitles</h1><p>${esc(audit)}. Items with any subtitle track, including forced-only or unknown-language tracks, count as covered.</p></div></div>
+  const node = content(`<div class="page-head"><div><h1>Subtitles</h1><p>${esc(audit)}. Each language is tracked on its own: a title can have one language and still get another. Embedded and external tracks both count, including forced-only ones.</p></div></div>
     ${notices(overview)}${summary(overview)}${controls(overview)}${tabs(overview)}
     ${session.subtitleTab === "jobs" ? "" : `<div class="row-actions request-filters"><select id="subtitle-library" aria-label="Library">
       <option value="">All libraries</option>${[...libraryNames].map(name => `<option value="${esc(name)}" ${name === library ? "selected" : ""}>${esc(name)}</option>`).join("")}
@@ -189,22 +167,22 @@ export async function subtitlesView() {
   const refreshButton = node.querySelector<HTMLButtonElement>("#subtitle-refresh");
   if (refreshButton) refreshButton.onclick = () => void runControl(refreshButton, reload);
   const selected = new Set<string>();
+  const language = overview.language;
   const languageInput = pick<HTMLInputElement>(node, "#subtitle-language");
-  const readLanguage = () => {
-    const language = languageInput.value.trim().toLowerCase();
-    if (!languagePattern.test(language)) throw new Error("Enter a three-letter ISO 639-2 language code, such as eng or fre.");
-    session.subtitleLanguage = language;
-    try { localStorage.setItem(subtitleLanguageKey, language); } catch { /* the language is a convenience only */ }
-    return language;
-  };
-  languageInput.onchange = () => {
-    try {
-      readLanguage();
-      updateSelection();
-    } catch (error) {
-      showError(error);
-    }
-  };
+  languageInput.onchange = () => void (async () => {
+    const value = languageInput.value.trim().toLowerCase().replace("_", "-");
+    if (!languagePattern.test(value)) throw new Error("Enter an ISO 639 language code, such as eng or en.");
+    // The server knows every spelling; keep the code it settles on.
+    const checked = await api<SubtitleOverview>(`/api/v1/subtitles?server_id=${encodeURIComponent(overview.server_id)}&language=${encodeURIComponent(value)}`);
+    if (!current()) return;
+    session.subtitleLanguage = checked.language;
+    session.subtitleOffset = 0;
+    try { localStorage.setItem(subtitleLanguageKey, checked.language); } catch { /* the language is a convenience only */ }
+    await reload();
+  })().catch(error => {
+    languageInput.value = overview.language;
+    showError(error);
+  });
   const server = node.querySelector<HTMLSelectElement>("#subtitle-server");
   if (server) server.onchange = () => {
     session.subtitleServer = server.value;
@@ -233,8 +211,7 @@ export async function subtitlesView() {
   const checkboxes = [...node.querySelectorAll<HTMLInputElement>(".subtitle-select")];
   let previewIDs: string[] = [];
   const updateSelection = () => {
-    const eligible = new Set(rows.filter(row => row.status === "missing" && !row.jobs.some(job =>
-      job.language === session.subtitleLanguage && job.blocks_batch)).map(row => row.media_source_id));
+    const eligible = new Set(requestableIDs(rows, language));
     for (const checkbox of checkboxes) {
       checkbox.disabled = !eligible.has(checkbox.value);
       if (checkbox.disabled) selected.delete(checkbox.value);
@@ -242,8 +219,8 @@ export async function subtitlesView() {
     }
     previewIDs = selected.size ? [...selected] : [...eligible].slice(0, subtitleBatchLimit);
     batch.disabled = !overview.audit || !previewIDs.length;
-    batch.textContent = selected.size ? `Download for ${selected.size} selected` :
-      previewIDs.length ? `Download for first ${previewIDs.length} eligible on this page` : "No eligible downloads on this page";
+    batch.textContent = selected.size ? `Request ${languageName(language)} for ${selected.size} selected` :
+      previewIDs.length ? `Request ${languageName(language)} for first ${previewIDs.length} on this page` : "Nothing to request on this page";
   };
   updateSelection();
   for (const input of checkboxes) input.onchange = () => {
@@ -256,17 +233,16 @@ export async function subtitlesView() {
     else selected.delete(input.value);
     updateSelection();
   };
-  batch.onclick = () => void runControl(batch, async () => {
-    if (!current()) return;
-    const language = readLanguage();
-    const ids = previewIDs;
-    if (!ids.length) return;
+  const request = async (ids: string[]) => {
+    if (!current() || !ids.length) return;
     const result = await api<{ queued: number }>("/api/v1/subtitles/batches", jsonRequest("POST", {
       server_id: overview.server_id, library, media_type: mediaType, language, media_source_ids: ids, limit: ids.length
     }));
-    showToast(result.queued ? `${result.queued} ${language} ${result.queued === 1 ? "download" : "downloads"} queued` : "Nothing new to queue");
+    showToast(result.queued ? `${result.queued} ${languageName(language)} ${result.queued === 1 ? "download" : "downloads"} queued` : `${languageName(language)} is already available or requested`);
     await reload();
-  });
+  };
+  batch.onclick = () => void runControl(batch, () => request(previewIDs));
+  bindAll<HTMLButtonElement>(node, ".subtitle-request", button => button.onclick = () => void runControl(button, () => request([button.dataset.source!])));
   const auditButton = pick<HTMLButtonElement>(node, "#subtitle-audit");
   auditButton.onclick = () => void runControl(auditButton, async () => {
     if (!current()) return;
@@ -277,9 +253,9 @@ export async function subtitlesView() {
   const followButton = pick<HTMLButtonElement>(node, "#subtitle-follow");
   followButton.onclick = () => void runControl(followButton, async () => {
     if (!current()) return;
-    const language = overview.follow_language ? "" : readLanguage();
-    await api("/api/v1/subtitles/follow", jsonRequest("PUT", { server_id: overview.server_id, language }));
-    showToast(language ? `New media without subtitles will get ${language}` : "Stopped following new media");
+    const follow = overview.follow_language ? "" : language;
+    await api("/api/v1/subtitles/follow", jsonRequest("PUT", { server_id: overview.server_id, language: follow }));
+    showToast(follow ? `New media without ${languageName(follow)} subtitles will get them` : "Stopped following new media");
     await reload();
   });
   bindAll<HTMLButtonElement>(node, ".subtitle-action", button => button.onclick = () => void runControl(button, async () => {

@@ -3,13 +3,21 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
+
+	"github.com/TechXTT/reelay/internal/langcode"
 )
 
 // Subtitle coverage of one media source, as the plugin reads it from Jellyfin.
+// present and missing say whether the source has any subtitle track at all.
+// Whether it has a given language is answered by its languages, never by this.
 const (
 	SubtitlePresent = "present"
 	SubtitleMissing = "missing"
@@ -55,7 +63,40 @@ const (
 	// subtitleLeaseExpired marks a download that was interrupted before the
 	// plugin reported it, for example by a restart.
 	subtitleLeaseExpired = "lease_expired"
+	// subtitlePluginOutdated marks a download that a plugin older than
+	// per-language requests refused because of a track in another language.
+	subtitlePluginOutdated = "plugin_outdated"
 )
+
+// States of one language on one media source, as shown to the operator.
+const (
+	SubtitleLanguageAvailable   = "available"
+	SubtitleLanguageMissing     = "missing"
+	SubtitleLanguageRequested   = "requested"
+	SubtitleLanguageDownloading = "downloading"
+	SubtitleLanguageFailed      = "failed"
+	SubtitleLanguageUnknown     = "unknown"
+)
+
+// subtitle_lang(code) is langcode.Normalize in SQL. Rows written before codes
+// were normalized, or by an older plugin, keep their spelling in the database
+// and still match.
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("subtitle_lang", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		switch value := args[0].(type) {
+		case string:
+			return langcode.Normalize(value), nil
+		case []byte:
+			return langcode.Normalize(string(value)), nil
+		default:
+			return langcode.Undetermined, nil
+		}
+	})
+}
+
+// subtitleHasLanguage is true when the coverage row c lists a track in the
+// canonical language bound to its one parameter.
+const subtitleHasLanguage = `EXISTS(SELECT 1 FROM json_each(c.subtitle_languages) t WHERE subtitle_lang(t.value)=?)`
 
 // Jobs in these states are still being worked on and are never replaced by a
 // new request for the same media source and language.
@@ -65,6 +106,8 @@ const subtitleActiveStates = `'queued','running','waiting','needs_review'`
 // replaces an existing job: the old job has finished and nothing is scheduled.
 const subtitleReplaceable = `subtitle_jobs.state IN ('covered','stale','cancelled','confirmed')
  OR (subtitle_jobs.state IN ('failed','no_match') AND subtitle_jobs.next_attempt_at IS NULL)`
+
+const subtitleReplaceableExpr = `(` + subtitleReplaceable + `)`
 
 // SubtitleSource is one playable media source in a coverage report. Season
 // and Episode are set for episodes only.
@@ -111,14 +154,30 @@ type SubtitleJobState struct {
 	Outcome     string `json:"outcome"`
 }
 
+// SubtitleLanguageState is where one language stands on one media source.
+// Requestable means a new request would queue a download. Retryable means the
+// job in JobID failed and can be retried.
+type SubtitleLanguageState struct {
+	Language    string `json:"language"`
+	State       string `json:"state"`
+	Requestable bool   `json:"requestable"`
+	Retryable   bool   `json:"retryable"`
+	JobID       int64  `json:"job_id,omitempty"`
+	JobState    string `json:"job_state,omitempty"`
+	Outcome     string `json:"outcome,omitempty"`
+}
+
 // SubtitleCoverage is a stored coverage row with the jobs for its source.
+// Languages has one entry per language with a track or a job, and one for the
+// language the list was asked about.
 type SubtitleCoverage struct {
 	SubtitleSource
-	ServerID    string             `json:"server_id"`
-	FirstSeenAt time.Time          `json:"first_seen_at"`
-	CheckedAt   time.Time          `json:"checked_at"`
-	Jobs        []SubtitleJobState `json:"jobs"`
-	JellyfinURL string             `json:"jellyfin_url,omitempty"`
+	Languages   []SubtitleLanguageState `json:"languages"`
+	ServerID    string                  `json:"server_id"`
+	FirstSeenAt time.Time               `json:"first_seen_at"`
+	CheckedAt   time.Time               `json:"checked_at"`
+	Jobs        []SubtitleJobState      `json:"jobs"`
+	JellyfinURL string                  `json:"jellyfin_url,omitempty"`
 }
 
 // SubtitleCandidate is a provider result that was not a confident match.
@@ -207,6 +266,7 @@ type SubtitleOverview struct {
 	AuditLibrary   string          `json:"audit_library,omitempty"`
 	AuditError     string          `json:"audit_error,omitempty"`
 	ServerID       string          `json:"server_id"`
+	Language       string          `json:"language"`
 	Servers        []string        `json:"servers"`
 	Audit          *SubtitleAudit  `json:"audit"`
 	AuditRequested bool            `json:"audit_requested"`
@@ -216,9 +276,12 @@ type SubtitleOverview struct {
 	Jobs           []SubtitleCount `json:"jobs"`
 }
 
-// SubtitleCoverageFilter selects coverage rows for the operator.
+// SubtitleCoverageFilter selects coverage rows for the operator. With a
+// canonical Language, present and missing in Status mean that language rather
+// than any subtitle track.
 type SubtitleCoverageFilter struct {
 	ServerID  string
+	Language  string
 	Library   string
 	Status    string
 	MediaType string
@@ -262,9 +325,26 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_
 }
 
 // enqueueSubtitleJob queues a download unless the same source and language
-// already has work in progress. It reports whether a job was queued.
+// already has work in progress, under any spelling of the language code. It
+// reports whether a job was queued. Jobs in other languages are not affected.
 func enqueueSubtitleJob(ctx context.Context, tx *sql.Tx, serverID, mediaSourceID, language, itemID, fingerprint, origin, now string) (bool, error) {
-	var result, err = tx.ExecContext(ctx, `INSERT INTO subtitle_jobs(server_id,media_source_id,language,item_id,fingerprint,origin,state,next_attempt_at,created_at,updated_at)
+	var stored string
+	var replaceable bool
+	var err = tx.QueryRowContext(ctx, `SELECT language,`+subtitleReplaceableExpr+` FROM subtitle_jobs
+ WHERE server_id=? AND media_source_id=? AND subtitle_lang(language)=? ORDER BY 2,language=? DESC,id LIMIT 1`,
+		serverID, mediaSourceID, language, language).Scan(&stored, &replaceable)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return false, fmt.Errorf("read subtitle job: %w", err)
+	case !replaceable:
+		return false, nil
+	default:
+		// Reuse the finished job's row, whichever spelling it was stored under.
+		language = stored
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO subtitle_jobs(server_id,media_source_id,language,item_id,fingerprint,origin,state,next_attempt_at,created_at,updated_at)
  VALUES(?,?,?,?,?,?,'queued',?,?,?)
  ON CONFLICT(server_id,media_source_id,language) DO UPDATE SET item_id=excluded.item_id,fingerprint=excluded.fingerprint,origin=excluded.origin,
  state='queued',attempts=0,checks=0,subtitle_id='',candidates='[]',outcome='',detail='',provider='',next_attempt_at=excluded.next_attempt_at,lease_until=NULL,updated_at=excluded.updated_at
@@ -282,11 +362,12 @@ func enqueueSubtitleJob(ctx context.Context, tx *sql.Tx, serverID, mediaSourceID
 }
 
 // StageCoverage stores one batch of a coverage pass. A replaced file marks
-// that source's unfinished jobs stale, and present subtitles close jobs that
-// have not downloaded anything yet. When new-import following is on and the
-// server has completed a pass before, a source that is newly seen, replaced,
-// or subsequently probed for one of those imports is queued if missing. It
-// returns how many sources were stored and how many jobs were queued.
+// that source's unfinished jobs stale, and a track closes jobs for its own
+// language that have not downloaded anything yet. When new-import following is
+// on and the server has completed a pass before, a source that is newly seen,
+// replaced, or subsequently probed for one of those imports is queued if it
+// lacks the followed language. It returns how many sources were stored and how
+// many jobs were queued.
 func (r *SubtitleRepository) StageCoverage(ctx context.Context, serverID, syncToken string, sources []SubtitleSource) (int, int, error) {
 	var queued int
 
@@ -308,12 +389,17 @@ func (r *SubtitleRepository) StageCoverage(ctx context.Context, serverID, syncTo
 			}
 			audited = previous.Library == "" || previous.LastFullAuditAt != nil
 		}
+		follow = langcode.Normalize(follow)
+		if follow == langcode.Undetermined {
+			follow = ""
+		}
 		for _, source := range sources {
 			var previousFingerprint string
 			var followPending bool
 			var languages string
 			var seen = true
 
+			source.SubtitleLanguages = langcode.NormalizeAll(source.SubtitleLanguages)
 			err = tx.QueryRowContext(ctx, `SELECT fingerprint,follow_pending FROM subtitle_coverage WHERE server_id=? AND media_source_id=?`,
 				serverID, source.MediaSourceID).Scan(&previousFingerprint, &followPending)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -325,9 +411,9 @@ func (r *SubtitleRepository) StageCoverage(ctx context.Context, serverID, syncTo
 			if !seen || replaced {
 				followPending = audited && follow != ""
 			}
-			queueImport := followPending && follow != "" && source.Status == SubtitleMissing
+			queueImport := followPending && follow != "" && source.Status != SubtitleUnknown && !slices.Contains(source.SubtitleLanguages, follow)
 			followPending = followPending && follow != "" && source.Status == SubtitleUnknown
-			languages, err = encodeJSON(nonNilStrings(source.SubtitleLanguages))
+			languages, err = encodeJSON(source.SubtitleLanguages)
 			if err != nil {
 				return err
 			}
@@ -349,10 +435,14 @@ func (r *SubtitleRepository) StageCoverage(ctx context.Context, serverID, syncTo
 					return fmt.Errorf("invalidate subtitle jobs: %w", err)
 				}
 			}
-			if source.Status == SubtitlePresent {
+			if source.Status == SubtitlePresent && len(source.SubtitleLanguages) > 0 {
+				args := []any{now, serverID, source.MediaSourceID}
+				for _, language := range source.SubtitleLanguages {
+					args = append(args, language)
+				}
 				_, err = tx.ExecContext(ctx, `UPDATE subtitle_jobs SET state='covered',outcome='subtitles_present',next_attempt_at=NULL,lease_until=NULL,updated_at=?
- WHERE server_id=? AND media_source_id=? AND (state IN ('queued','needs_review') OR (state IN ('failed','no_match') AND next_attempt_at IS NOT NULL))`,
-					now, serverID, source.MediaSourceID)
+ WHERE server_id=? AND media_source_id=? AND (state IN ('queued','needs_review') OR (state IN ('failed','no_match') AND next_attempt_at IS NOT NULL))
+ AND subtitle_lang(language) IN (`+placeholders(len(source.SubtitleLanguages))+`)`, args...)
 				if err != nil {
 					return fmt.Errorf("close covered subtitle jobs: %w", err)
 				}
@@ -479,8 +569,8 @@ func (r *SubtitleRepository) RequestAudit(ctx context.Context, serverID, library
 	return r.s.KV().Set(ctx, subtitleRequestKey(serverID), value)
 }
 
-// SetFollow sets the language queued for new media without subtitles; an
-// empty language turns following off.
+// SetFollow sets the language queued for new media that lacks it; an empty
+// language turns following off.
 func (r *SubtitleRepository) SetFollow(ctx context.Context, serverID, language string) error {
 	if language == "" {
 		return r.s.KV().Delete(ctx, subtitleFollowKey(serverID))
@@ -488,26 +578,27 @@ func (r *SubtitleRepository) SetFollow(ctx context.Context, serverID, language s
 	return r.s.KV().Set(ctx, subtitleFollowKey(serverID), language)
 }
 
-// QueueBatch queues downloads in language for sources currently missing
-// subtitles: the listed sources, or when none are listed the first missing
-// sources in library order. Sources with work in progress are skipped. It
-// returns how many jobs were queued.
+// QueueBatch queues downloads in the canonical language for probed sources
+// without a track in it, whatever other languages they have: the listed
+// sources, or when none are listed the first such sources in library order.
+// Sources with work in progress in that language are skipped. It returns how
+// many jobs were queued.
 func (r *SubtitleRepository) QueueBatch(ctx context.Context, filter SubtitleCoverageFilter, language string, mediaSourceIDs []string) (int, error) {
 	var queued int
 
 	err := r.s.InTx(ctx, func(tx *sql.Tx) error {
 		var now = FormatTime(r.s.nowUTC())
 		var query = `SELECT c.media_source_id,c.item_id,c.fingerprint FROM subtitle_coverage c
- WHERE c.server_id=? AND c.status='missing' AND (?='' OR c.library=?) AND (?='' OR c.media_type=?)
- AND NOT EXISTS(SELECT 1 FROM subtitle_jobs j WHERE j.server_id=c.server_id AND j.media_source_id=c.media_source_id AND j.language=?
+ WHERE c.server_id=? AND c.status<>'unknown' AND NOT ` + subtitleHasLanguage + ` AND (?='' OR c.library=?) AND (?='' OR c.media_type=?)
+ AND NOT EXISTS(SELECT 1 FROM subtitle_jobs j WHERE j.server_id=c.server_id AND j.media_source_id=c.media_source_id AND subtitle_lang(j.language)=?
    AND NOT (` + strings.ReplaceAll(subtitleReplaceable, "subtitle_jobs.", "j.") + `))`
-		var args = []any{filter.ServerID, filter.Library, filter.Library, filter.MediaType, filter.MediaType, language}
+		var args = []any{filter.ServerID, language, filter.Library, filter.Library, filter.MediaType, filter.MediaType, language}
 		var rows *sql.Rows
 		var err error
 
 		type candidate struct{ mediaSourceID, itemID, fingerprint string }
 		if len(mediaSourceIDs) > 0 {
-			query += ` AND c.media_source_id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(mediaSourceIDs)), ",") + `)`
+			query += ` AND c.media_source_id IN (` + placeholders(len(mediaSourceIDs)) + `)`
 			for _, id := range mediaSourceIDs {
 				args = append(args, id)
 			}
@@ -515,7 +606,7 @@ func (r *SubtitleRepository) QueueBatch(ctx context.Context, filter SubtitleCove
 		if len(mediaSourceIDs) == 0 {
 			// An automatic selection must advance past previous attempts. The operator
 			// can explicitly retry an exhausted job after correcting its cause.
-			query += ` AND NOT EXISTS (SELECT 1 FROM subtitle_jobs j WHERE j.server_id=c.server_id AND j.media_source_id=c.media_source_id AND j.language=? AND j.fingerprint=c.fingerprint AND j.state IN ('failed','no_match','cancelled'))`
+			query += ` AND NOT EXISTS (SELECT 1 FROM subtitle_jobs j WHERE j.server_id=c.server_id AND j.media_source_id=c.media_source_id AND subtitle_lang(j.language)=? AND j.fingerprint=c.fingerprint AND j.state IN ('failed','no_match','cancelled'))`
 			args = append(args, language)
 		}
 		query += ` ORDER BY c.media_type,c.series_title,c.season,c.episode,c.title,c.edition,c.media_source_id LIMIT ?`
@@ -549,7 +640,8 @@ func (r *SubtitleRepository) QueueBatch(ctx context.Context, filter SubtitleCove
 // Lease hands the plugin up to limit due jobs and marks them running (or keeps
 // them waiting for a verify) until the lease expires. An expired lease makes
 // the job due again, so work resumes after a restart of either side. Nothing
-// is leased while the server is paused after a provider limit.
+// is leased while the server is paused after a provider limit. Languages of one
+// source do not wait for each other.
 func (r *SubtitleRepository) Lease(ctx context.Context, serverID string, limit int) (SubtitleLease, error) {
 	var lease = SubtitleLease{Jobs: []SubtitleLeasedJob{}}
 
@@ -580,7 +672,7 @@ func (r *SubtitleRepository) Lease(ctx context.Context, serverID string, limit i
 		rows, err = tx.QueryContext(ctx, `SELECT id,state,media_source_id,item_id,language,fingerprint,subtitle_id FROM subtitle_jobs j
  WHERE server_id=? AND next_attempt_at IS NOT NULL AND next_attempt_at<=? AND state IN ('queued','running','waiting','failed','no_match')
  AND NOT EXISTS (SELECT 1 FROM subtitle_jobs other WHERE other.server_id=j.server_id AND other.media_source_id=j.media_source_id
- AND other.id<>j.id AND other.state IN ('running','waiting') AND (j.state NOT IN ('running','waiting') OR other.id<j.id))
+ AND other.id<>j.id AND subtitle_lang(other.language)=subtitle_lang(j.language) AND other.state IN ('running','waiting') AND (j.state NOT IN ('running','waiting') OR other.id<j.id))
  ORDER BY next_attempt_at,id LIMIT ?`, serverID, FormatTime(now), min(limit, SubtitleLeaseLimit))
 		if err != nil {
 			return fmt.Errorf("select due subtitle jobs: %w", err)
@@ -590,6 +682,7 @@ func (r *SubtitleRepository) Lease(ctx context.Context, serverID string, limit i
 			var state string
 
 			err := row.Scan(&value.ID, &state, &value.MediaSourceID, &value.ItemID, &value.Language, &value.Fingerprint, &value.SubtitleID)
+			value.Language = langcode.Normalize(value.Language)
 			value.Kind = "download"
 			if state == "waiting" || state == "running" {
 				value.Kind = "verify"
@@ -632,14 +725,14 @@ func (r *SubtitleRepository) Report(ctx context.Context, serverID string, result
 		var limited bool
 
 		for _, result := range results {
-			var state, sourceID, fingerprint, previousOutcome string
+			var state, sourceID, language, fingerprint, previousOutcome string
 			var attempts int
 			var checks int
 			var next any
 			var candidates = "[]"
 			var outcome = result.Outcome
-			var err = tx.QueryRowContext(ctx, `SELECT state,attempts,checks,media_source_id,fingerprint,outcome FROM subtitle_jobs WHERE id=? AND server_id=? AND lease_token=? AND lease_token<>'' AND lease_until>? AND state IN ('running','waiting')`,
-				result.JobID, serverID, result.LeaseToken, stamp).Scan(&state, &attempts, &checks, &sourceID, &fingerprint, &previousOutcome)
+			var err = tx.QueryRowContext(ctx, `SELECT state,attempts,checks,media_source_id,language,fingerprint,outcome FROM subtitle_jobs WHERE id=? AND server_id=? AND lease_token=? AND lease_token<>'' AND lease_until>? AND state IN ('running','waiting')`,
+				result.JobID, serverID, result.LeaseToken, stamp).Scan(&state, &attempts, &checks, &sourceID, &language, &fingerprint, &previousOutcome)
 
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
@@ -664,11 +757,17 @@ func (r *SubtitleRepository) Report(ctx context.Context, serverID string, result
 			} else if outcome == SubtitleConfirmed || outcome == SubtitleNotVisible {
 				continue
 			}
+			if outcome == SubtitleCovered && result.Coverage != nil && !slices.Contains(langcode.NormalizeAll(result.Coverage.SubtitleLanguages), langcode.Normalize(language)) {
+				// Only a plugin that applies the old any-track rule says this.
+				outcome = subtitlePluginOutdated
+			}
 			switch outcome {
 			case SubtitleDownloaded:
 				state, attempts, checks, next = "waiting", attempts+1, 0, subtitleRetryAt(now, subtitleVerifyDelay)
 			case SubtitleConfirmed, SubtitleCovered, SubtitleStale:
 				state, next = result.Outcome, nil
+			case subtitlePluginOutdated:
+				state, next = "failed", nil
 			case SubtitleNoMatch:
 				state, attempts = "no_match", attempts+1
 				if attempts < subtitleNoMatchAttempts {
@@ -764,7 +863,7 @@ func subtitleFailureDelay(outcome string, attempts int) time.Duration {
 
 // refreshSubtitleCoverage updates a known source's coverage from a job's re-read.
 func refreshSubtitleCoverage(ctx context.Context, tx *sql.Tx, serverID string, source SubtitleSource, now string) error {
-	var languages, err = encodeJSON(nonNilStrings(source.SubtitleLanguages))
+	var languages, err = encodeJSON(langcode.NormalizeAll(source.SubtitleLanguages))
 
 	if err != nil {
 		return err
@@ -778,7 +877,7 @@ func refreshSubtitleCoverage(ctx context.Context, tx *sql.Tx, serverID string, s
 }
 
 // JobAction applies an operator action to a job. "retry" queues it again
-// against the source's current file, which must still lack subtitles;
+// against the source's current file, which must still lack that language;
 // "choose" downloads one of a reviewed job's candidates; "cancel" stops
 // unfinished work. It returns ErrNotFound or ErrConflict.
 func (r *SubtitleRepository) JobAction(ctx context.Context, id int64, action, subtitleID string) error {
@@ -786,10 +885,11 @@ func (r *SubtitleRepository) JobAction(ctx context.Context, id int64, action, su
 		var now = FormatTime(r.s.nowUTC())
 		var state string
 		var raw string
+		var language string
 		var candidates []SubtitleCandidate
 		var result sql.Result
 		var count int64
-		var err = tx.QueryRowContext(ctx, `SELECT state,candidates FROM subtitle_jobs WHERE id=?`, id).Scan(&state, &raw)
+		var err = tx.QueryRowContext(ctx, `SELECT state,candidates,language FROM subtitle_jobs WHERE id=?`, id).Scan(&state, &raw, &language)
 
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -804,8 +904,10 @@ func (r *SubtitleRepository) JobAction(ctx context.Context, id int64, action, su
  fingerprint=(SELECT c.fingerprint FROM subtitle_coverage c WHERE c.server_id=subtitle_jobs.server_id AND c.media_source_id=subtitle_jobs.media_source_id),
  item_id=(SELECT c.item_id FROM subtitle_coverage c WHERE c.server_id=subtitle_jobs.server_id AND c.media_source_id=subtitle_jobs.media_source_id)
  WHERE id=? AND state IN ('failed','no_match','needs_review','stale','cancelled','covered')
- AND EXISTS(SELECT 1 FROM subtitle_coverage c WHERE c.server_id=subtitle_jobs.server_id AND c.media_source_id=subtitle_jobs.media_source_id AND c.status='missing')`,
-				now, now, id)
+ AND EXISTS(SELECT 1 FROM subtitle_coverage c WHERE c.server_id=subtitle_jobs.server_id AND c.media_source_id=subtitle_jobs.media_source_id AND c.status<>'unknown' AND NOT `+subtitleHasLanguage+`)
+ AND NOT EXISTS(SELECT 1 FROM subtitle_jobs other WHERE other.server_id=subtitle_jobs.server_id AND other.media_source_id=subtitle_jobs.media_source_id
+ AND other.id<>subtitle_jobs.id AND subtitle_lang(other.language)=? AND other.state IN (`+subtitleActiveStates+`))`,
+				now, now, id, langcode.Normalize(language), langcode.Normalize(language))
 		case "choose":
 			if err = decodeJSON(raw, &candidates); err != nil {
 				return err
@@ -846,8 +948,10 @@ func containsCandidate(candidates []SubtitleCandidate, id string) bool {
 
 // Overview summarizes the server's coverage and jobs. An empty serverID picks
 // the first server that reported coverage, else the first synchronized one.
-func (r *SubtitleRepository) Overview(ctx context.Context, serverID string) (SubtitleOverview, error) {
-	var overview = SubtitleOverview{Servers: []string{}, Coverage: []SubtitleCount{}, Jobs: []SubtitleCount{}}
+// With a canonical language, coverage counts sources by whether they have that
+// language; without one, by whether they have any subtitle track.
+func (r *SubtitleRepository) Overview(ctx context.Context, serverID, language string) (SubtitleOverview, error) {
+	var overview = SubtitleOverview{Language: language, Servers: []string{}, Coverage: []SubtitleCount{}, Jobs: []SubtitleCount{}}
 	var rows *sql.Rows
 	var raw string
 	var found bool
@@ -909,7 +1013,11 @@ func (r *SubtitleRepository) Overview(ctx context.Context, serverID string) (Sub
 	if err != nil {
 		return overview, err
 	}
-	rows, err = r.s.ro.QueryContext(ctx, `SELECT media_type,status,COUNT(*) FROM subtitle_coverage WHERE server_id=? GROUP BY media_type,status ORDER BY media_type,status`, serverID)
+	if overview.Follow != "" {
+		overview.Follow = langcode.Normalize(overview.Follow)
+	}
+	rows, err = r.s.ro.QueryContext(ctx, `SELECT media_type,`+subtitleStatusFor+` AS language_status,COUNT(*) FROM subtitle_coverage c WHERE server_id=? GROUP BY media_type,language_status ORDER BY media_type,language_status`,
+		language, language, serverID)
 	if err != nil {
 		return overview, fmt.Errorf("count subtitle coverage: %w", err)
 	}
@@ -939,11 +1047,16 @@ func (r *SubtitleRepository) Overview(ctx context.Context, serverID string) (Sub
 	return overview, err
 }
 
+// subtitleStatusFor is coverage row c's status for the canonical language bound
+// to its two parameters, or for any subtitle track when that is empty.
+const subtitleStatusFor = `CASE WHEN ?='' OR c.status='unknown' THEN c.status WHEN ` + subtitleHasLanguage + ` THEN 'present' ELSE 'missing' END`
+
 // ListCoverage pages through a server's coverage in library order and returns
-// the total matching the filter. Each row carries its jobs.
+// the total matching the filter. Each row carries its jobs and the state of
+// each language.
 func (r *SubtitleRepository) ListCoverage(ctx context.Context, filter SubtitleCoverageFilter) ([]SubtitleCoverage, int, error) {
-	var where = `WHERE server_id=? AND (?='' OR status=?) AND (?='' OR media_type=?) AND (?='' OR library=?)`
-	var args = []any{filter.ServerID, filter.Status, filter.Status, filter.MediaType, filter.MediaType, filter.Library, filter.Library}
+	var where = `c WHERE server_id=? AND (?='' OR ` + subtitleStatusFor + `=?) AND (?='' OR media_type=?) AND (?='' OR library=?)`
+	var args = []any{filter.ServerID, filter.Status, filter.Language, filter.Language, filter.Status, filter.MediaType, filter.MediaType, filter.Library, filter.Library}
 	var total int
 	var rows *sql.Rows
 	var values []SubtitleCoverage
@@ -978,6 +1091,7 @@ func (r *SubtitleRepository) ListCoverage(ctx context.Context, filter SubtitleCo
 		if err = decodeJSON(languages, &value.SubtitleLanguages); err != nil {
 			return value, err
 		}
+		value.SubtitleLanguages = langcode.NormalizeAll(value.SubtitleLanguages)
 		if value.FirstSeenAt, err = ParseTime(firstSeen); err != nil {
 			return value, err
 		}
@@ -993,8 +1107,8 @@ func (r *SubtitleRepository) ListCoverage(ctx context.Context, filter SubtitleCo
 		index[value.MediaSourceID] = i
 		ids = append(ids, value.MediaSourceID)
 	}
-	rows, err = r.s.ro.QueryContext(ctx, `SELECT media_source_id,id,language,state,outcome,NOT (`+subtitleReplaceable+`) FROM subtitle_jobs WHERE server_id=? AND media_source_id IN (`+
-		strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")+`) ORDER BY language`, ids...)
+	rows, err = r.s.ro.QueryContext(ctx, `SELECT media_source_id,id,language,state,outcome,NOT `+subtitleReplaceableExpr+` FROM subtitle_jobs WHERE server_id=? AND media_source_id IN (`+
+		placeholders(len(values))+`) ORDER BY language`, ids...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list subtitle coverage jobs: %w", err)
 	}
@@ -1006,9 +1120,60 @@ func (r *SubtitleRepository) ListCoverage(ctx context.Context, filter SubtitleCo
 		if err = rows.Scan(&mediaSourceID, &job.ID, &job.Language, &job.State, &job.Outcome, &job.BlocksBatch); err != nil {
 			return nil, 0, err
 		}
+		job.Language = langcode.Normalize(job.Language)
 		values[index[mediaSourceID]].Jobs = append(values[index[mediaSourceID]].Jobs, job)
 	}
+	for i := range values {
+		values[i].Languages = subtitleLanguageStates(values[i], filter.Language)
+	}
 	return values, total, rows.Err()
+}
+
+// subtitleLanguageStates derives where each language of a source stands. A
+// listed track wins over any job. A finished job whose track is not listed
+// leaves the language missing, so it can be requested again.
+func subtitleLanguageStates(source SubtitleCoverage, asked string) []SubtitleLanguageState {
+	var known = source.Status != SubtitleUnknown
+	var states []SubtitleLanguageState
+	var jobs = make(map[string]SubtitleJobState, len(source.Jobs))
+	var languages = slices.Clone(source.SubtitleLanguages)
+
+	for _, job := range source.Jobs {
+		// Two spellings of one language can both have a job from before codes
+		// were normalized. The one still being worked on is the one that counts.
+		if previous, ok := jobs[job.Language]; !ok || (job.BlocksBatch && !previous.BlocksBatch) {
+			jobs[job.Language] = job
+		}
+		languages = append(languages, job.Language)
+	}
+	if asked != "" {
+		languages = append(languages, asked)
+	}
+	slices.Sort(languages)
+	for _, language := range slices.Compact(languages) {
+		var value = SubtitleLanguageState{Language: language, State: SubtitleLanguageMissing}
+		var job, hasJob = jobs[language]
+
+		if hasJob {
+			value.JobID, value.JobState, value.Outcome = job.ID, job.State, job.Outcome
+		}
+		switch {
+		case slices.Contains(source.SubtitleLanguages, language):
+			value.State = SubtitleLanguageAvailable
+		case job.State == "queued" || job.State == "needs_review":
+			value.State = SubtitleLanguageRequested
+		case job.State == "running" || job.State == "waiting":
+			value.State = SubtitleLanguageDownloading
+		case job.State == "failed" || job.State == "no_match":
+			value.State = SubtitleLanguageFailed
+			value.Retryable = known
+		case !known:
+			value.State = SubtitleLanguageUnknown
+		}
+		value.Requestable = known && value.State != SubtitleLanguageAvailable && !job.BlocksBatch
+		states = append(states, value)
+	}
+	return states
 }
 
 // ListJobs pages through a server's jobs, most recently updated first,
@@ -1044,6 +1209,7 @@ func (r *SubtitleRepository) ListJobs(ctx context.Context, serverID, state strin
 		if err != nil {
 			return value, err
 		}
+		value.Language = langcode.Normalize(value.Language)
 		value.Season = nullInt(season)
 		value.Episode = nullInt(episode)
 		if err = decodeJSON(candidates, &value.Candidates); err != nil {

@@ -25,8 +25,9 @@ namespace Jellyfin.Plugin.Reelay.Services;
 
 // Reads subtitle coverage from Jellyfin's probed streams and downloads
 // subtitles that Reelay queued, through the providers and storage configured
-// in Jellyfin. Coverage follows the zero-track rule: any subtitle stream,
-// including forced-only and unknown-language tracks, counts as present.
+// in Jellyfin. A download runs when the file has no track in its language,
+// whatever other subtitles exist. The coverage status only says whether there
+// is any subtitle track; Reelay decides per language from the listed languages.
 public sealed class SubtitleService : BackgroundService
 {
     private const int BatchSize = 400;
@@ -189,14 +190,14 @@ public sealed class SubtitleService : BackgroundService
             return (Result(job, "stale", "The file changed since the job was queued", coverage), 0);
         if (job.Kind == "verify")
         {
-            if (coverage.Status == "present" && HasLanguage(source, job.Language)) return (Result(job, "confirmed", string.Empty, coverage), 0);
+            if (coverage.Status == "present" && SubtitleTracks.HasLanguage(source.MediaStreams, job.Language, FindLanguage)) return (Result(job, "confirmed", string.Empty, coverage), 0);
             try { QueueRefresh(video); }
             catch (Exception ex) { return (Result(job, "not_visible", "Jellyfin refresh failed: " + ex.Message, coverage), 0); }
             return (Result(job, "not_visible", "Jellyfin does not list the downloaded track yet", coverage), 0);
         }
         // Exclude covered and unprobed files before even contacting a provider.
-        if (coverage.Status == "present") return (Result(job, "covered", "Subtitles are already present", coverage), 0);
-        if (coverage.Status != "missing") return (Result(job, "stale", "Jellyfin has not probed the file yet", coverage), 0);
+        if (SubtitleTracks.Refusal(coverage.Status, source.MediaStreams, job.Language, FindLanguage) is { } refusal)
+            return (Result(job, refusal.Outcome, refusal.Detail, coverage), 0);
         var options = _libraryManager.GetLibraryOptions(video);
         if (!_subtitleManager.GetSupportedProviders(catalogItem).Any(provider =>
             !(options.DisabledSubtitleFetchers ?? Array.Empty<string>()).Contains(provider.Name, StringComparer.OrdinalIgnoreCase)))
@@ -223,14 +224,15 @@ public sealed class SubtitleService : BackgroundService
             }
             var provider = chosen.ProviderName ?? string.Empty;
             (video, source, coverage) = Inspect();
-            if (video is null || coverage is null || coverage.Fingerprint != job.Fingerprint)
+            if (video is null || source is null || coverage is null || coverage.Fingerprint != job.Fingerprint)
                 return (Result(job, "stale", "The media file changed or became inaccessible before download", coverage), 0);
-            if (coverage.Status == "present") return (Result(job, "covered", "Subtitles appeared before download", coverage), 0);
-            if (coverage.Status != "missing") return (Result(job, "stale", "The current file is awaiting a Jellyfin probe", coverage), 0);
+            if (SubtitleTracks.Refusal(coverage.Status, source.MediaStreams, job.Language, FindLanguage) is { } lateRefusal)
+                return (Result(job, lateRefusal.Outcome, lateRefusal.Detail, coverage), 0);
             options = _libraryManager.GetLibraryOptions(video);
             if (ScheduleConflict(options, job.Language) is { } changedSchedule) return (Result(job, "failed", changedSchedule, coverage), 0);
             if ((options.DisabledSubtitleFetchers ?? Array.Empty<string>()).Contains(provider, StringComparer.OrdinalIgnoreCase))
                 return (Result(job, "no_provider", "The selected subtitle provider was disabled during the search", coverage), 0);
+            // Jellyfin saves under an unused file name, so existing subtitles are kept.
             await _subtitleManager.DownloadSubtitles(video, options, chosen.Id, cancellationToken).ConfigureAwait(false);
             try { QueueRefresh(video); }
             catch (Exception ex)
@@ -325,7 +327,7 @@ public sealed class SubtitleService : BackgroundService
         var probed = streams.Any(static stream => stream.Type is MediaStreamType.Video or MediaStreamType.Audio);
         var staleProbe = owner.HasChanged(modified) || (source.Size is > 0 && source.Size != length);
         var status = staleProbe ? "unknown" : subtitles.Count > 0 ? "present" : probed ? "missing" : "unknown";
-        var languages = subtitles.Select(static stream => string.IsNullOrWhiteSpace(stream.Language) ? "und" : stream.Language.ToLowerInvariant()).Distinct().ToList();
+        var languages = SubtitleTracks.Languages(subtitles, FindLanguage);
         var episode = catalogItem as Episode;
         return new SubtitleCoverage(
             source.Id,
@@ -343,19 +345,9 @@ public sealed class SubtitleService : BackgroundService
             JellyfinIdentity.StableId(string.Join('|', source.Path, length.ToString(CultureInfo.InvariantCulture), modified.Ticks.ToString(CultureInfo.InvariantCulture))));
     }
 
-    private bool HasLanguage(MediaSourceInfo source, string language)
-        => (source.MediaStreams ?? Array.Empty<MediaStream>()).Any(stream => stream.Type == MediaStreamType.Subtitle && SameLanguage(stream.Language, language));
+    private bool SameLanguage(string? value, string language) => SubtitleTracks.SameLanguage(value, language, FindLanguage);
 
-    // Providers and streams may name a language with a two- or three-letter
-    // code (including bibliographic variants such as fre and fra).
-    private bool SameLanguage(string? value, string language)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return false;
-        if (string.Equals(value, language, StringComparison.OrdinalIgnoreCase)) return true;
-        var wanted = _localization.FindLanguageInfo(language);
-        var actual = _localization.FindLanguageInfo(value);
-        return wanted is not null && actual is not null && string.Equals(wanted.Name, actual.Name, StringComparison.OrdinalIgnoreCase);
-    }
+    private string? FindLanguage(string value) => _localization.FindLanguageInfo(value)?.ThreeLetterISOLanguageName;
 
     private IReadOnlyList<string> ProviderNames()
     {

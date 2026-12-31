@@ -10,7 +10,7 @@ BIN_DIR     := bin
 DIST_DIR    := dist
 
 VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-PLUGIN_VERSION ?= 0.2.0
+PLUGIN_VERSION ?= 0.2.1
 COMMIT      ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE        ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 

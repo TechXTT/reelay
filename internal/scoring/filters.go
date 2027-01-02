@@ -256,6 +256,8 @@ func contentUnits(p parser.Parsed, files int) int {
 		return 10 * seasons
 	case len(p.Episodes) > 1:
 		return len(p.Episodes)
+	case p.AbsoluteEnd > p.AbsoluteEp:
+		return p.AbsoluteEnd - p.AbsoluteEp + 1
 	default:
 		return 1
 	}

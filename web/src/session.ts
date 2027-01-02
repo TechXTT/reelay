@@ -1,4 +1,4 @@
-import type { MediaType, Principal, View } from "./types.ts";
+import type { MediaType, Principal, RequestSource, View } from "./types.ts";
 
 export const discoverUserKey = "reelay.discover-user";
 export const discoverTypeKey = "reelay.discover-type";
@@ -13,6 +13,9 @@ export const session = {
   discoverUser: localStorage.getItem(discoverUserKey) ?? "",
   discoverType: (localStorage.getItem(discoverTypeKey) === "series" ? "series" : "movie") as MediaType,
   requestsOffset: 0,
+  // Empty means every user, or every source. Operators only.
+  requestsUser: "",
+  requestsSource: "" as RequestSource | "",
   upgradesOffset: 0,
   subtitleServer: "",
   subtitleTab: "missing" as "missing" | "unknown" | "present" | "jobs",

@@ -49,6 +49,11 @@ type Parsed struct {
 
 	// AbsoluteEp is anime-style continuous numbering across seasons.
 	AbsoluteEp int `json:"absolute_ep,omitempty"`
+	// AbsoluteEnd is the last episode of a batch numbered "01-13", else 0.
+	AbsoluteEnd int `json:"absolute_end,omitempty"`
+	// TitleYear is a year that stood right after the title, before the episode
+	// number. Unlike Year it never comes from the rest of the name.
+	TitleYear int `json:"title_year,omitempty"`
 
 	// AirDate is set for daily shows, as YYYY-MM-DD.
 	AirDate string `json:"air_date,omitempty"`
@@ -149,6 +154,7 @@ func Parse(raw string) Parsed {
 		if trailingYear > 0 {
 			titlePart = head
 			p.Year = trailingYear
+			p.TitleYear = trailingYear
 		}
 	}
 
@@ -156,8 +162,13 @@ func Parse(raw string) Parsed {
 	// "Vinland Saga S2 - 07 [1080p]". The season marker wins the boundary
 	// because it comes first, leaving the absolute number in the remainder.
 	if p.AbsoluteEp == 0 && p.Season > 0 {
-		if abs := absoluteAfterMarker(rest); abs > 0 {
-			p.AbsoluteEp = abs
+		if abs, end, padded := absoluteAfterMarker(rest); abs > 0 {
+			p.AbsoluteEp, p.AbsoluteEnd = abs, end
+			// "S2 - 05" also reads as seasons 2 to 5. Two digits make it an
+			// episode, unless the name says "Seasons".
+			if padded && !strings.HasPrefix(strings.ToLower(rest), "seasons") {
+				p.SeasonEnd = 0
+			}
 			// A bare "S2" looked like a season pack until the absolute number
 			// showed up. One episode, not a whole season.
 			if len(p.Episodes) == 0 {

@@ -188,6 +188,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		{"PATCH /api/v1/series/{id}", accessOperator, withID(s.handleSeriesPatch)},
 		{"DELETE /api/v1/series/{id}", accessOperator, collectionDelete(s.deleteSeriesCollection)},
 		{"POST /api/v1/series/{id}/search", accessOperator, withID(s.handleSeriesSearch)},
+		{"GET /api/v1/series/{id}/diagnostics", accessOperator, s.forTitle("series", s.replyDiagnostics)},
+		{"POST /api/v1/series/{id}/actions", accessOperator, s.forTitle("series", s.titleAction)},
+		{"POST /api/v1/series/{id}/grab", accessOperator, s.forTitle("series", s.grabForRequest)},
 
 		{"GET /api/v1/movies", accessOperator, listHandler(s.store.Movies().List)},
 		{"POST /api/v1/movies", accessOperator, s.handleMovieCreate},
@@ -195,10 +198,14 @@ func (s *Server) routes(mux *http.ServeMux) {
 		{"PATCH /api/v1/movies/{id}", accessOperator, withID(s.handleMoviePatch)},
 		{"DELETE /api/v1/movies/{id}", accessOperator, collectionDelete(s.deleteMovieCollection)},
 		{"POST /api/v1/movies/{id}/search", accessOperator, s.forceSearch(model.SubjectMovie, "movie")},
+		{"GET /api/v1/movies/{id}/diagnostics", accessOperator, s.forTitle("movie", s.replyDiagnostics)},
+		{"POST /api/v1/movies/{id}/actions", accessOperator, s.forTitle("movie", s.titleAction)},
+		{"POST /api/v1/movies/{id}/grab", accessOperator, s.forTitle("movie", s.grabForRequest)},
 
 		{"PATCH /api/v1/episodes/{id}", accessOperator, withID(s.handleEpisodePatch)},
 		{"POST /api/v1/episodes/{id}/search", accessOperator, s.forceSearch(model.SubjectEpisode, "episode")},
 		{"GET /api/v1/episodes/{id}/candidates", accessOperator, withID(s.handleCandidates)},
+		{"GET /api/v1/episodes/{id}/diagnostics", accessOperator, withID(s.handleEpisodeDiagnostics)},
 		{"POST /api/v1/episodes/{id}/grab", accessOperator, withID(s.handleEpisodeGrab)},
 
 		{"GET /api/v1/upgrades", accessOperator, s.handleUpgrades},

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -15,9 +16,26 @@ import (
 )
 
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) error {
-	serverID, userID, err := userScope(r)
-	if err != nil {
-		return err
+	query := r.URL.Query()
+	member := principalFrom(r).Role != roleOperator
+	source := query.Get("source")
+	if source == "all" {
+		source = ""
+	}
+	if source != "" && source != model.SourceReelay && source != model.SourceJellyfin {
+		return BadRequest("source must be all, reelay or jellyfin")
+	}
+	// An operator who names no user sees every tracked title.
+	everyone := !member && query.Get("server_id") == "" && query.Get("user_id") == ""
+	var serverID, userID string
+	var err error
+	if !everyone {
+		if serverID, userID, err = userScope(r); err != nil {
+			return err
+		}
+		if source == model.SourceReelay {
+			return BadRequest("titles added in Reelay have no Jellyfin user; leave out server_id and user_id")
+		}
 	}
 	offset := 0
 	if raw := r.URL.Query().Get("offset"); raw != "" {
@@ -29,7 +47,16 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) error {
 	if offset < 0 || offset > 1000000 {
 		return BadRequest("offset must be between 0 and 1000000")
 	}
-	values, err := s.store.Requests().ListPage(r.Context(), serverID, userID, offset, r.URL.Query().Get("attention") == "true")
+	attention := query.Get("attention") == "true"
+	var values []model.MediaRequest
+	if everyone {
+		values, err = s.store.Requests().Activity(r.Context(), source, offset, attention)
+	} else {
+		values, err = s.store.Requests().ListPage(r.Context(), serverID, userID, offset, attention)
+		if err == nil && !member {
+			err = s.store.Requests().AddProvenance(r.Context(), values)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -38,10 +65,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	now := s.clock.Now().UTC()
-	member := principalFrom(r).Role != roleOperator
 	for i := range values {
 		s.describeRequestWait(&values[i], incidents, member, now)
-		if base := s.cfg.Availability.JellyfinServers[values[i].ServerID]; base != "" && values[i].JellyfinItemID != "" {
+		if base := s.cfg.Availability.JellyfinServers[cmp.Or(values[i].LinkServerID, values[i].ServerID)]; base != "" && values[i].JellyfinItemID != "" {
 			values[i].JellyfinURL = strings.TrimRight(base, "/") + "/web/index.html#!/details?id=" + url.QueryEscape(values[i].JellyfinItemID)
 		}
 	}
@@ -174,14 +200,7 @@ func (s *Server) handleRequestAction(w http.ResponseWriter, r *http.Request, id 
 		if request.CancelledAt != nil {
 			return Conflict("request was withdrawn")
 		}
-		retried, err = s.store.Requests().RetryImports(r.Context(), request)
-		if err != nil {
-			return requestActionFailed(err)
-		}
-		if retried == 0 {
-			return Conflict("no failed imports with a recorded completed download can be retried")
-		}
-		if err := s.engine.Trigger("status"); err != nil {
+		if retried, err = s.retryImports(r.Context(), request); err != nil {
 			return err
 		}
 	default:
@@ -189,6 +208,19 @@ func (s *Server) handleRequestAction(w http.ResponseWriter, r *http.Request, id 
 	}
 	s.publishRequestsUpdated(request.ServerID, request.UserID)
 	return reply(w, r, http.StatusOK, map[string]any{"action": body.Action, "retried": retried})
+}
+
+// retryImports reschedules the failed imports of a request whose download is
+// still there and returns how many. Errors are final API errors.
+func (s *Server) retryImports(ctx context.Context, request model.MediaRequest) (int, error) {
+	retried, err := s.store.Requests().RetryImports(ctx, request)
+	if err != nil {
+		return 0, requestActionFailed(err)
+	}
+	if retried == 0 {
+		return 0, Conflict("no failed imports with a recorded completed download can be retried")
+	}
+	return retried, s.engine.Trigger("status")
 }
 
 // retryRequest forces a search for every retryable subject of the request and

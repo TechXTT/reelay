@@ -59,6 +59,10 @@ func (r *SeriesRepository) GetByTMDBID(ctx context.Context, id int) (model.Serie
 	return findOne(r.s.ro.QueryRowContext(ctx, selectSeriesSQL+" WHERE tmdb_id = ?", id), scanSeries, fmt.Sprintf("series tmdb %d", id))
 }
 
+func (r *SeriesRepository) GetByTVmazeID(ctx context.Context, id int) (model.Series, error) {
+	return findOne(r.s.ro.QueryRowContext(ctx, selectSeriesSQL+" WHERE tvmaze_id = ? AND tvmaze_id > 0", id), scanSeries, fmt.Sprintf("series tvmaze %d", id))
+}
+
 func (r *SeriesRepository) List(ctx context.Context) ([]model.Series, error) {
 	rows, err := r.s.ro.QueryContext(ctx, selectSeriesSQL+" ORDER BY sort_title, year")
 	if err != nil {

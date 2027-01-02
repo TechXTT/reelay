@@ -251,14 +251,28 @@ requesting a series. Season 0 selects specials. Episodes wait for their air date
 plus the configured grace period. Existing broader monitoring is preserved when
 a narrower scope is requested for the same shared series.
 
-The Requests view pages through requests in batches of 100 for the selected
-synchronized Jellyfin user, even after the recommendation leaves Discover. It
-shows download and import status, errors, retry timing, and series episode counts. Imported
+The Requests view lists every title Reelay tracks, in pages of 100: those an
+operator added in Reelay and those a Jellyfin user requested. A title appears
+once, labelled with its source and, for requests, who asked for it. Filter it by
+source or by Jellyfin user; members see only their own requests. Requests stay
+listed after the recommendation leaves Discover. It shows download and import status, errors, retry timing, and series episode counts. Imported
 media and availability confirmed by Jellyfin library sync are separate signals;
 a series present in Jellyfin does not mean all its episodes are available.
 With `auth.logins_enabled` off, the user selector is an operator filter under
 Reelay's shared bearer token. With it on, household members sign in with their
 Jellyfin account and see only their own data; see [Household logins](#household-logins).
+
+#### Anime
+
+Mark a series as anime when you add it, or later in its settings. Shows that
+TVmaze files under Anime are marked by default, and your choice always wins.
+Reelay then also matches releases that carry only an absolute episode number,
+such as `Show - 17` or a batch `Show - 01-13`. The numbers are counted from the
+TVmaze episode list and shown next to each episode. Specials are not counted, and
+counting stops at a gap in the list rather than guess. A number that could mean
+two different episodes, such as `Show S2 - 13`, is rejected with that reason;
+**Results** next to an episode shows it. Sequels that TVmaze lists as their own
+show are separate series.
 
 #### Household logins
 

@@ -306,7 +306,7 @@ func TestSeriesRequestSummaryPrioritizesAttentionAndNamesUnmonitoredEpisodes(t *
 	if err != nil || len(requests) != 1 || requests[0].State != "not_monitored" {
 		t.Fatalf("unmonitored summary=%+v err=%v", requests, err)
 	}
-	if _, err := st.Writer().ExecContext(ctx, `UPDATE episodes SET air_date=? WHERE series_id=?`, "2027-01-01T00:00:00Z", series.ID); err != nil {
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE episodes SET air_date=? WHERE series_id=?`, store.FormatTime(time.Now().AddDate(1, 0, 0)), series.ID); err != nil {
 		t.Fatal(err)
 	}
 	requests, err = st.Requests().List(ctx, "server", "user")

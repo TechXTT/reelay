@@ -82,7 +82,16 @@ func (e *Engine) grabStoredRelease(ctx context.Context, subject model.SubjectTyp
 		if err != nil {
 			return model.Grab{}, err
 		}
-		packLocks, _, packErr := e.lockPackEpisodes(ctx, episodes, id, parsed, intent.owner+"-season-pack", false)
+		series, err := e.store.Series().Get(ctx, episode.SeriesID)
+		if err != nil {
+			return model.Grab{}, err
+		}
+		sizes := model.SeasonSizes(episodes)
+		covers := func(episode model.Episode) bool {
+			covered, _ := parsed.CoversNumber(episode.Numbering(sizes[episode.Season]), series.IsAnime)
+			return covered
+		}
+		packLocks, _, packErr := e.lockPackEpisodes(ctx, episodes, id, covers, intent.owner+"-season-pack", false)
 		if packErr != nil {
 			_, _ = e.store.Transitions().SearchRetryLocked(ctx, lock,
 				e.clock.Now().Add(15*time.Minute), intent.owner+" grab coordination failed", packErr.Error(), false)

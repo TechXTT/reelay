@@ -20,6 +20,25 @@ const (
 	WaitSearchRetry    = "search_retry"
 )
 
+// Where a tracked title came from.
+const (
+	SourceReelay   = "reelay"
+	SourceJellyfin = "jellyfin"
+)
+
+// Requester is one Jellyfin user's request for a title.
+type Requester struct {
+	RequestID   int64      `json:"request_id"`
+	ServerID    string     `json:"server_id"`
+	UserID      string     `json:"user_id"`
+	DisplayName string     `json:"display_name"`
+	RequestedAt time.Time  `json:"requested_at"`
+	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
+}
+
+// MediaRequest is one Jellyfin user's request, or in the operator's activity
+// list one tracked title. A tracked title has no request ID and no user; its
+// SubjectType and SubjectID identify it.
 type MediaRequest struct {
 	ID                int64        `json:"id"`
 	ServerID          string       `json:"server_id"`
@@ -55,6 +74,18 @@ type MediaRequest struct {
 	SubtitleLanguages []string     `json:"subtitle_languages,omitempty"`
 	JellyfinURL       string       `json:"jellyfin_url"`
 	Trial             *SeriesTrial `json:"trial,omitempty"`
+
+	// Filled for operators only. Sources says how the title got here, and
+	// Requesters who asked for it in Jellyfin. A title added in Reelay by an
+	// operator has no requester: Reelay does not know who it was.
+	Sources        []string    `json:"sources,omitempty"`
+	Requesters     []Requester `json:"requesters,omitempty"`
+	QualityProfile string      `json:"quality_profile,omitempty"`
+	AddedAt        *time.Time  `json:"added_at,omitempty"`
+	LastActivityAt *time.Time  `json:"last_activity_at,omitempty"`
+
+	// LinkServerID is the Jellyfin server that has JellyfinItemID.
+	LinkServerID string `json:"-"`
 
 	// WaitObservedAt is when the download client wait was last observed.
 	WaitObservedAt *time.Time `json:"-"`

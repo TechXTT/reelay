@@ -13,8 +13,14 @@ import (
 var illegalSegment = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
 var emptyBrackets = regexp.MustCompile(`\[\s*\]`)
 
-func parseSource(source string, fallback parser.Parsed) parser.Parsed {
+// parseSource reads a file name and fills what it lacks from the release name.
+// resolve, if set, refines the file's own numbering before that.
+func parseSource(source string, fallback parser.Parsed, resolve func(parser.Parsed) parser.Parsed) parser.Parsed {
 	var parsed = parser.Parse(filepath.Base(source))
+
+	if resolve != nil {
+		parsed = resolve(parsed)
+	}
 
 	if parsed.Title == "" || parsed.Resolution == "" {
 		parsed = mergeParsed(parsed, fallback)

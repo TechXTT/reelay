@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,13 +48,14 @@ type tvmazeSearchResult struct {
 }
 
 type tvmazeShow struct {
-	ID             int    `json:"id"`
-	Name           string `json:"name"`
-	Status         string `json:"status"`
-	Premiered      string `json:"premiered"`
-	Runtime        int    `json:"runtime"`
-	AverageRuntime int    `json:"averageRuntime"`
-	Summary        string `json:"summary"`
+	ID             int      `json:"id"`
+	Name           string   `json:"name"`
+	Status         string   `json:"status"`
+	Genres         []string `json:"genres"`
+	Premiered      string   `json:"premiered"`
+	Runtime        int      `json:"runtime"`
+	AverageRuntime int      `json:"averageRuntime"`
+	Summary        string   `json:"summary"`
 	Externals      struct {
 		IMDB string `json:"imdb"`
 		TVDB int    `json:"thetvdb"`
@@ -130,6 +132,9 @@ func convertTVmazeShow(s tvmazeShow) Series {
 		TVmazeID: s.ID, Title: s.Name, Year: yearFromDate(s.Premiered),
 		Status: s.Status, RuntimeMinutes: runtime, IMDBID: s.Externals.IMDB,
 		Overview: stripHTML(s.Summary), PosterURL: poster,
+		// "Anime" is an editorial TVmaze genre. Type Animation with a Japanese
+		// language would also catch shows that are numbered by season.
+		AnimeSuggested: slices.Contains(s.Genres, "Anime"),
 	}
 }
 

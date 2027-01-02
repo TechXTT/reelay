@@ -8,7 +8,8 @@ function resultCard(item: MetadataMatch, index: number, type: string, profiles: 
       ${item.poster_url ? `<img src="${esc(item.poster_url)}" alt="">` : `<div class="poster-fallback">${esc(item.title.charAt(0))}</div>`}
       <div><h2>${esc(item.title)}</h2><p>${esc(item.year || "Year unknown")}</p><small>${esc(item.overview || "")}</small></div>
       <div class="add-controls"><select data-profile>${profiles.map(profile => `<option value="${profile.id}" ${profile.is_default ? "selected" : ""}>${esc(profile.name)}</option>`).join("")}</select>
-      ${type === "series" ? `<select data-monitor><option value="future_only">Future only</option><option value="all">All episodes</option><option value="latest_season">Latest season</option></select>` : ""}
+      ${type === "series" ? `<select data-monitor><option value="future_only">Future only</option><option value="all">All episodes</option><option value="latest_season">Latest season</option></select>
+        <label class="anime-choice"><input type="checkbox" data-anime ${item.anime_suggested ? "checked" : ""}> Anime${item.anime_suggested ? " (suggested by TVmaze)" : ""}</label>` : ""}
       <button class="command add-result" data-index="${index}">+ <span>Add</span></button></div></article>`;
 }
 
@@ -16,6 +17,7 @@ function addRequestBody(type: string, result: MetadataMatch, parent: HTMLElement
   const profile_id = Number(pick<HTMLSelectElement>(parent, "[data-profile]").value);
   if (type === "series") {
     return { query: result.title, tvmaze_id: result.tvmaze_id, profile_id,
+      is_anime: pick<HTMLInputElement>(parent, "[data-anime]").checked,
       monitor_mode: pick<HTMLSelectElement>(parent, "[data-monitor]").value };
   }
   return { query: result.title, tmdb_id: result.tmdb_id, year: result.year, profile_id };

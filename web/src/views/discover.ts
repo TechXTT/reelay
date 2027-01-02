@@ -165,7 +165,7 @@ export async function discoverView(selectedUser = session.discoverUser, mediaTyp
   const recommendations = recommendationPage.items ?? [];
   if (session.current !== "discover" || session.discoverUser !== key || session.discoverType !== mediaType) return;
   const node = content(`${discoverHead(user, users, key, mediaType, recommendations)}
-    ${trialsSection(trialPage.items)}
+    ${trialsSection(trialPage.items ?? [])}
     <div class="discover-toolbar"><label>Look beyond<select id="direction-genre"></select></label>
       <button class="command" id="change-direction">Change direction</button><button class="command" id="usual-picks" hidden>Back to my picks</button></div>
     <p id="direction-status" role="status"></p>
@@ -482,7 +482,7 @@ async function discoverHistory(serverID: string, userID: string, mediaType: Medi
   const history = await api<RecommendationHistoryResponse>(`/api/v1/recommendations/history?${query}`);
   const ratingFor = new Map(history.ratings.map(value => [value.tmdb_id, value.rating]));
   const dialog = openDialog(`<header class="preview-header"><h2>Rating &amp; dismissal history</h2><button class="command history-close" autofocus>Close</button></header><p>Up to 100 dismissed titles; ratings remain part of your taste profile.</p>
-    <div class="feedback-history">${history.items.map(recommendation => feedbackHistoryRow(recommendation, ratingFor)).join("") || "No rating or dismissal history yet."}</div>`, ".history-close");
+    <div class="feedback-history">${(history.items ?? []).map(recommendation => feedbackHistoryRow(recommendation, ratingFor)).join("") || "No rating or dismissal history yet."}</div>`, ".history-close");
   bindAll<HTMLButtonElement>(dialog, ".history-action", button => button.onclick = () => void runControl(button, async () => {
     const action = button.dataset.action;
     const rating = Number(pick<HTMLSelectElement>(button.closest("article")!, "select").value);

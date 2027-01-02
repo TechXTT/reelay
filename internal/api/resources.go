@@ -29,6 +29,14 @@ func reply(w http.ResponseWriter, r *http.Request, status int, v any) error {
 	return nil
 }
 
+// orEmpty replaces a nil slice, which JSON would encode as null, with an empty one.
+func orEmpty[T any](values []T) []T {
+	if values == nil {
+		return []T{}
+	}
+	return values
+}
+
 // withID parses the positive {id} path value before calling h.
 func withID(h func(http.ResponseWriter, *http.Request, int64) error) handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
@@ -81,7 +89,8 @@ type seriesCreateRequest struct {
 	MonitorMode model.MonitorMode `json:"monitor_mode"`
 	ProfileID   int64             `json:"profile_id"`
 	RootFolder  string            `json:"root_folder"`
-	IsAnime     bool              `json:"is_anime"`
+	// IsAnime overrides the metadata provider's suggestion when it is set.
+	IsAnime *bool `json:"is_anime"`
 }
 
 func (s *Server) handleSeriesCreate(w http.ResponseWriter, r *http.Request) error {
@@ -118,9 +127,18 @@ func (s *Server) handleSeriesCreate(w http.ResponseWriter, r *http.Request) erro
 	if req.MonitorMode == "" {
 		req.MonitorMode = model.MonitorFutureOnly
 	}
+	if selected.TVmazeID > 0 {
+		if existing, err := s.store.Series().GetByTVmazeID(r.Context(), selected.TVmazeID); err == nil {
+			return Conflict("%s is already in Reelay", existing.Title)
+		}
+	}
+	isAnime := selected.AnimeSuggested
+	if req.IsAnime != nil {
+		isAnime = *req.IsAnime
+	}
 	created, err := s.store.Series().Create(r.Context(), model.Series{Title: selected.Title,
 		Year: selected.Year, TVmazeID: selected.TVmazeID, IMDBID: selected.IMDBID,
-		Aliases: selected.Aliases, IsAnime: req.IsAnime, MonitorMode: req.MonitorMode,
+		Aliases: selected.Aliases, IsAnime: isAnime, MonitorMode: req.MonitorMode,
 		Status: model.SeriesFollowing, ProfileID: req.ProfileID, RootFolder: req.RootFolder,
 		RuntimeMinutes: selected.RuntimeMinutes})
 	if err != nil {
@@ -169,12 +187,20 @@ func (s *Server) handleSeriesPatch(w http.ResponseWriter, r *http.Request, id in
 	if req.ProfileID != nil {
 		item.ProfileID = *req.ProfileID
 	}
-	if req.IsAnime != nil {
+	animeChanged := req.IsAnime != nil && *req.IsAnime != item.IsAnime
+	if animeChanged {
 		item.IsAnime = *req.IsAnime
 	}
 	item, err = s.store.Series().Update(r.Context(), item)
 	if err != nil {
 		return BadRequest("invalid series update").WithCause(err)
+	}
+	if animeChanged {
+		// Works from the stored episodes, so it needs neither TVmaze nor an
+		// active series; the next refresh repeats it from fresh metadata.
+		if err := s.store.Episodes().RenumberAbsolute(r.Context(), item.ID, item.IsAnime); err != nil {
+			return err
+		}
 	}
 	return reply(w, r, http.StatusOK, item)
 }

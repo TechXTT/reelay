@@ -262,7 +262,7 @@ func (r *TransitionRepository) History(ctx context.Context, subject model.Subjec
 		return nil, fmt.Errorf("transition history %s:%d: %w", subject, id, err)
 	}
 	defer rows.Close()
-	var out []model.StateTransition
+	out := make([]model.StateTransition, 0)
 	for rows.Next() {
 		var v model.StateTransition
 		var from sql.NullString

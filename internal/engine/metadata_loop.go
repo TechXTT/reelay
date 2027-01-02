@@ -66,6 +66,9 @@ func (e *Engine) MetadataOnce(ctx context.Context) (err error) {
 			continue
 		}
 		refreshed++
+		if item.IsAnime {
+			numberAnimeEpisodes(episodes)
+		}
 		var trialEpisodes []int64
 		if trialLimit > 0 {
 			trialEpisodes, err = e.prepareTrialEpisodes(ctx, item.ID, episodes)
@@ -85,6 +88,19 @@ func (e *Engine) MetadataOnce(ctx context.Context) (err error) {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// numberAnimeEpisodes sets the absolute numbers, which TVmaze does not provide.
+// Storing the refreshed episodes backfills series added before it was done.
+func numberAnimeEpisodes(episodes []metadata.Episode) {
+	stored := make([]model.Episode, len(episodes))
+	for i, episode := range episodes {
+		stored[i] = episodeModel(0, episode)
+	}
+	numbers := model.AbsoluteNumbers(stored)
+	for i, episode := range episodes {
+		episodes[i].AbsoluteNumber = numbers[[2]int{episode.Season, episode.Number}]
+	}
 }
 
 const metadataLastRunKey = "engine.metadata.last_run"

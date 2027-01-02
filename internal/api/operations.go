@@ -246,7 +246,7 @@ func (s *Server) handleLiveSearch(w http.ResponseWriter, r *http.Request) error 
 		categories = []int{indexer.CatMovies, indexer.CatMoviesDVDR, indexer.CatMoviesHD}
 	}
 	var releases []indexer.Release
-	var failures []string
+	failures := make([]string, 0)
 	for _, client := range s.indexers {
 		values, err := client.Search(r.Context(), indexer.Query{Term: term, Categories: categories})
 		if err != nil {

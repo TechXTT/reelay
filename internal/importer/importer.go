@@ -136,7 +136,7 @@ func (s *Service) importMovieGrab(ctx context.Context, grab model.Grab, fallback
 	var primaryPath, quality string
 	for _, video := range videos {
 		var source = video.source
-		var fileParsed = parseSource(source, fallback)
+		var fileParsed = parseSource(source, fallback, nil)
 		var values = templateValues(fileParsed, strings.ToLower(filepath.Ext(source)))
 
 		values["Title"], values["Year"] = movie.Title, number(movie.Year, 4)
@@ -185,11 +185,27 @@ func (s *Service) importEpisodeGrab(ctx context.Context, grab model.Grab,
 	if err != nil {
 		return err
 	}
+	known, err := s.store.Episodes().ListBySeries(ctx, series.ID)
+	if err != nil {
+		return err
+	}
+	sizes := model.SeasonSizes(known)
+	covers := func(parsed parser.Parsed, episode model.Episode) bool {
+		covered, _ := parsed.CoversNumber(episode.Numbering(sizes[episode.Season]), series.IsAnime)
+		return covered
+	}
+	var resolve func(parser.Parsed) parser.Parsed
+	if series.IsAnime {
+		resolve = func(parsed parser.Parsed) parser.Parsed {
+			return parser.ResolveAnime(parsed, append([]string{series.Title}, series.Aliases...))
+		}
+	}
+	single := !fallback.IsSeasonPack && len(fallback.Episodes) <= 1 && fallback.AbsoluteEnd == 0
 	results := make(map[int64]episodeImportResult, len(episodes))
 	for _, video := range videos {
 		var source = video.source
-		var fileParsed = parseSource(source, fallback)
-		var episode, ok = matchingEpisode(fileParsed, episodes, !fallback.IsSeasonPack && len(fallback.Episodes) <= 1)
+		var fileParsed = parseSource(source, fallback, resolve)
+		var episode, ok = matchingEpisode(fileParsed, episodes, single, covers)
 
 		if !ok {
 			// A pack may contain specials or unmonitored episodes. Downloading a
@@ -242,18 +258,11 @@ func (s *Service) importEpisodeGrab(ctx context.Context, grab model.Grab,
 	return errors.Join(failures...)
 }
 
-func matchingEpisode(parsed parser.Parsed, episodes []model.Episode, allowSingleFallback bool) (model.Episode, bool) {
-	if parsed.FirstEpisode() > 0 {
+func matchingEpisode(parsed parser.Parsed, episodes []model.Episode, allowSingleFallback bool,
+	covers func(parser.Parsed, model.Episode) bool) (model.Episode, bool) {
+	if parsed.FirstEpisode() > 0 || parsed.AbsoluteEp > 0 {
 		for _, episode := range episodes {
-			if parsed.CoversEpisode(episode.Season, episode.Number) {
-				return episode, true
-			}
-		}
-		return model.Episode{}, false
-	}
-	if parsed.AbsoluteEp > 0 {
-		for _, episode := range episodes {
-			if episode.AbsoluteNumber == parsed.AbsoluteEp {
+			if covers(parsed, episode) {
 				return episode, true
 			}
 		}

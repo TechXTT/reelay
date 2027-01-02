@@ -124,11 +124,13 @@ function controls(overview: SubtitleOverview) {
 async function listBody(serverID: string, language: string, offset: number) {
   if (session.subtitleTab === "jobs") {
     const page = await api<SubtitlePage<SubtitleJob>>(`/api/v1/subtitles/jobs?server_id=${encodeURIComponent(serverID)}&limit=${subtitlesPageSize}&offset=${offset}`);
-    return { total: page.total, rows: [] as SubtitleCoverageRow[], hasMore: page.has_more, jobs: page.items, html: page.items.length ? page.items.map(jobRow).join("") : `<div class="empty">No subtitle downloads yet.</div>` };
+    const items = page.items ?? [];
+    return { total: page.total, rows: [] as SubtitleCoverageRow[], hasMore: page.has_more, jobs: items, html: items.length ? items.map(jobRow).join("") : `<div class="empty">No subtitle downloads yet.</div>` };
   }
   const mediaType = session.subtitleMediaType ? `&media_type=${session.subtitleMediaType}` : "";
   const page = await api<SubtitlePage<SubtitleCoverageRow>>(`/api/v1/subtitles/coverage?server_id=${encodeURIComponent(serverID)}&language=${encodeURIComponent(language)}&status=${session.subtitleTab}&library=${encodeURIComponent(session.subtitleLibrary)}${mediaType}&limit=${subtitlesPageSize}&offset=${offset}`);
-  return { total: page.total, rows: page.items, hasMore: page.has_more, jobs: [] as SubtitleJob[], html: page.items.length ? page.items.map(row => coverageRow(row, language)).join("") : `<div class="empty">Nothing in this list.</div>` };
+  const items = page.items ?? [];
+  return { total: page.total, rows: items, hasMore: page.has_more, jobs: [] as SubtitleJob[], html: items.length ? items.map(row => coverageRow(row, language)).join("") : `<div class="empty">Nothing in this list.</div>` };
 }
 
 export async function subtitlesView() {

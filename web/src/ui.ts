@@ -52,7 +52,7 @@ export function isEditing() {
     document.activeElement?.matches("input, select, textarea"));
 }
 
-export async function runControl(control: HTMLButtonElement | HTMLSelectElement, action: () => Promise<void>,
+export async function runControl(control: HTMLButtonElement | HTMLSelectElement | HTMLInputElement, action: () => Promise<void>,
   recover?: () => void, keepDisabledOnSuccess = false) {
   if (control.disabled) return;
   control.disabled = true;

@@ -11,7 +11,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web /src/web/dist ./web/dist
-ARG VERSION=0.2.1
+ARG VERSION=0.3.0
 ARG COMMIT=none
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -ldflags "-s -w -X github.com/TechXTT/reelay/internal/buildinfo.Version=${VERSION} -X github.com/TechXTT/reelay/internal/buildinfo.Commit=${COMMIT}" \

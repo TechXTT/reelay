@@ -184,6 +184,31 @@ func (r *EpisodeRepository) UpsertMetadata(ctx context.Context, in model.Episode
 	return out, created, nil
 }
 
+// RenumberAbsolute sets the absolute number of every stored episode of an anime
+// series, or clears them for any other series.
+func (r *EpisodeRepository) RenumberAbsolute(ctx context.Context, seriesID int64, anime bool) error {
+	return r.s.InTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE episodes SET absolute_number=0 WHERE series_id=? AND absolute_number<>0`, seriesID); err != nil || !anime {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, selectEpisodeSQL+` WHERE series_id=?`, seriesID)
+		if err != nil {
+			return fmt.Errorf("list series %d episodes: %w", seriesID, err)
+		}
+		episodes, err := collectRows(rows, scanEpisode)
+		if err != nil {
+			return err
+		}
+		for key, number := range model.AbsoluteNumbers(episodes) {
+			if _, err := tx.ExecContext(ctx, `UPDATE episodes SET absolute_number=? WHERE series_id=? AND season=? AND number=?`,
+				number, seriesID, key[0], key[1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 const selectEpisodeSQL = `SELECT id, series_id, season, number, absolute_number,
  title, air_date, state, COALESCE(chosen_release_id, 0), imported_path,
  imported_quality, search_attempts, next_search_at, first_wanted_at, last_error,

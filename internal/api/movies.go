@@ -42,6 +42,11 @@ func (s *Server) handleMovieCreate(w http.ResponseWriter, r *http.Request) error
 	if req.RootFolder == "" {
 		req.RootFolder = s.cfg.Library.MovieRoot
 	}
+	if selected.TMDBID > 0 {
+		if existing, err := s.store.Movies().GetByTMDBID(r.Context(), selected.TMDBID); err == nil {
+			return Conflict("%s is already in Reelay", existing.Title)
+		}
+	}
 	created, err := s.store.Movies().Create(r.Context(), model.Movie{Title: selected.Title,
 		Year: selected.Year, TMDBID: selected.TMDBID, IMDBID: selected.IMDBID,
 		RuntimeMinutes: selected.RuntimeMinutes, ProfileID: req.ProfileID,

@@ -5,6 +5,7 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"time"
@@ -500,6 +501,66 @@ type ImportRecord struct {
 	At           time.Time   `json:"at"`
 }
 
+// EpisodeNumber identifies an episode in both numbering schemes. Absolute is 0
+// when the count from the start of the series is not known for certain.
+type EpisodeNumber struct {
+	Season     int
+	Episode    int
+	Absolute   int
+	SeasonSize int
+}
+
+// Numbering identifies e, given how many numbered episodes its season has.
+func (e Episode) Numbering(seasonSize int) EpisodeNumber {
+	return EpisodeNumber{Season: e.Season, Episode: e.Number, Absolute: e.AbsoluteNumber, SeasonSize: seasonSize}
+}
+
+// SeasonSizes counts the numbered episodes of each season.
+func SeasonSizes(episodes []Episode) map[int]int {
+	sizes := make(map[int]int)
+	for _, episode := range episodes {
+		if episode.Number > 0 {
+			sizes[episode.Season]++
+		}
+	}
+	return sizes
+}
+
+// AbsoluteNumbers counts anime episodes from the start of the series, keyed by
+// season and number. Specials (season 0 or number 0) are not counted.
+//
+// The count is only right when nothing is missing, so it stops at the first
+// gap, duplicate or skipped season, and leaves every later episode without a
+// number. A season may restart at 1 or continue the count of the one before.
+func AbsoluteNumbers(episodes []Episode) map[[2]int]int {
+	regular := make([]Episode, 0, len(episodes))
+	for _, episode := range episodes {
+		if episode.Season > 0 && episode.Number > 0 {
+			regular = append(regular, episode)
+		}
+	}
+	slices.SortFunc(regular, func(a, b Episode) int {
+		return cmp.Or(cmp.Compare(a.Season, b.Season), cmp.Compare(a.Number, b.Number))
+	})
+	numbers := make(map[[2]int]int, len(regular))
+	for i, episode := range regular {
+		follows := episode.Number == 1
+		if i > 0 {
+			previous := regular[i-1]
+			if episode.Season == previous.Season {
+				follows = episode.Number == previous.Number+1
+			} else {
+				follows = episode.Season == previous.Season+1 && (episode.Number == 1 || episode.Number == i+1)
+			}
+		}
+		if !follows {
+			break
+		}
+		numbers[[2]int{episode.Season, episode.Number}] = i + 1
+	}
+	return numbers
+}
+
 // Wanted is the matching target handed to the parser: what we are looking for,
 // stripped of everything the parser does not need.
 type Wanted struct {
@@ -510,13 +571,18 @@ type Wanted struct {
 	Title   string
 	Aliases []string
 
-	Year int // movies only; 0 for episodes
+	Year int // the movie's year, or the year an anime series started; else 0
 
 	Season     int
 	Episode    int
 	AbsoluteEp int
 
 	IsAnime bool
+	// SeasonSize is how many numbered episodes the wanted season has, or 0.
+	SeasonSize int
+	// WantedNumbers lists every episode of an anime series still missing, which
+	// is what a batch with absolute numbers is scored against.
+	WantedNumbers []EpisodeNumber
 
 	// WantedEpisodes lets a season pack be evaluated against everything still
 	// missing from that season, which is what makes pack scoring meaningful.

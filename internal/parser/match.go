@@ -65,8 +65,15 @@ func (m *Matcher) Match(p Parsed) MatchResult {
 	if p.Title == "" {
 		return matchNo("release name could not be parsed into a title")
 	}
-	if res := m.matchTitle(p); !res.OK {
+	p = m.Resolve(p)
+	matched, res := m.matchTitle(p)
+	if !res.OK {
 		return res
+	}
+	if m.want.IsAnime && p.AbsoluteEp > 0 && p.Season == 0 && len(p.Episodes) == 0 {
+		if res := matchAbsolute(p, matched, m.want.Year); !res.OK {
+			return res
+		}
 	}
 
 	switch m.want.Kind {
@@ -79,17 +86,26 @@ func (m *Matcher) Match(p Parsed) MatchResult {
 	}
 }
 
-func (m *Matcher) matchTitle(p Parsed) MatchResult {
+// Resolve applies ResolveAnime for an anime target and returns p otherwise.
+func (m *Matcher) Resolve(p Parsed) Parsed {
+	if !m.want.IsAnime {
+		return p
+	}
+	return ResolveAnime(p, append([]string{m.want.Title}, m.want.Aliases...))
+}
+
+// matchTitle also returns the normalised wanted title that matched.
+func (m *Matcher) matchTitle(p Parsed) (string, MatchResult) {
 	pm := NormalizeForMatch(p.Title)
 	for _, t := range m.titles {
 		if p.Title == t.raw || pm == t.normalized {
-			return matchOK()
+			return t.normalized, matchOK()
 		}
 		if t.budget > 0 && Levenshtein(pm, t.normalized, t.budget) <= t.budget {
-			return matchOK()
+			return t.normalized, matchOK()
 		}
 	}
-	return matchNo("title %q does not match %q", p.Title, m.want.Title)
+	return "", matchNo("title %q does not match %q", p.Title, m.want.Title)
 }
 
 func matchMovie(p Parsed, want model.Wanted) MatchResult {
@@ -110,16 +126,13 @@ func matchMovie(p Parsed, want model.Wanted) MatchResult {
 
 func matchEpisode(p Parsed, want model.Wanted) MatchResult {
 	// Anime absolute numbering: a release may identify the episode only by its
-	// continuous number, with no season at all.
-	if want.IsAnime && want.AbsoluteEp > 0 && p.AbsoluteEp > 0 {
-		if p.AbsoluteEp == want.AbsoluteEp {
-			return matchOK()
+	// continuous number. An explicit season and episode always decides instead,
+	// because the importer goes by that pair too.
+	if want.IsAnime && p.AbsoluteEp > 0 && len(p.Episodes) == 0 {
+		if ok, why := p.CoversNumber(wantedNumber(want), true); !ok {
+			return matchNo("%s", why)
 		}
-		// An absolute number that disagrees is only decisive when there is no
-		// season/episode pair to fall back on.
-		if p.Season == 0 && len(p.Episodes) == 0 {
-			return matchNo("absolute episode %d does not match wanted %d", p.AbsoluteEp, want.AbsoluteEp)
-		}
+		return matchOK()
 	}
 
 	if p.AirDate != "" {
@@ -129,6 +142,9 @@ func matchEpisode(p Parsed, want model.Wanted) MatchResult {
 	}
 
 	if p.Season == 0 {
+		if p.AbsoluteEp > 0 {
+			return matchNo("release is numbered %d without a season; absolute numbers are only matched for series marked as anime", p.AbsoluteEp)
+		}
 		return matchNo("release has no season number")
 	}
 	if p.IsSeasonPack && len(p.Episodes) == 0 {
@@ -151,6 +167,10 @@ func matchEpisode(p Parsed, want model.Wanted) MatchResult {
 	return matchOK()
 }
 
+func wantedNumber(want model.Wanted) model.EpisodeNumber {
+	return model.EpisodeNumber{Season: want.Season, Episode: want.Episode, Absolute: want.AbsoluteEp, SeasonSize: want.SeasonSize}
+}
+
 func formatEpisodes(eps []int) string {
 	if len(eps) == 0 {
 		return " (season pack)"
@@ -165,6 +185,15 @@ func formatEpisodes(eps []int) string {
 // WantedEpisodesCovered counts how many of the caller's still-missing episodes
 // this release would supply. Season-pack scoring needs the count, not a bool.
 func WantedEpisodesCovered(p Parsed, want model.Wanted) int {
+	if want.IsAnime && p.AbsoluteEp > 0 && len(p.Episodes) == 0 {
+		n := 0
+		for _, number := range want.WantedNumbers {
+			if ok, _ := p.CoversNumber(number, true); ok {
+				n++
+			}
+		}
+		return n
+	}
 	if len(want.WantedEpisodes) == 0 {
 		return 0
 	}

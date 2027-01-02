@@ -203,12 +203,20 @@ const requestEpisodeScope = `(mr.monitor_mode<>'' OR mr.seasons_json='[]' OR ep.
       OR EXISTS(SELECT 1 FROM series_trial_episodes te WHERE te.request_id=mr.id AND te.episode_id=ep.id))`
 
 func (r *RequestRepository) DiagnosticEpisodes(ctx context.Context, request model.MediaRequest, limit int) ([]model.Episode, error) {
-	var rows, err = r.s.ro.QueryContext(ctx, selectEpisodeSQL+` ep
+	// Without a request the series itself is asked about, in full.
+	scope := `?=0 AND ?=ep.series_id`
+	scopeArgs := []any{request.ID, request.SubjectID}
+	if request.ID > 0 {
+		scope = `EXISTS(SELECT 1 FROM media_requests mr JOIN series sr ON sr.id=mr.subject_id AND sr.tmdb_id=mr.tmdb_id
+     WHERE mr.id=? AND mr.subject_type='series' AND sr.id=ep.series_id AND sr.tmdb_id=? AND ` + requestEpisodeScope + `)`
+		scopeArgs = []any{request.ID, request.TMDBID}
+	}
+	args := append([]any{request.SubjectID}, append(scopeArgs, limit)...)
+	rows, err := r.s.ro.QueryContext(ctx, selectEpisodeSQL+` ep
  WHERE ep.series_id=? AND ep.state NOT IN ('unmonitored','imported')
-   AND EXISTS(SELECT 1 FROM media_requests mr JOIN series sr ON sr.id=mr.subject_id AND sr.tmdb_id=mr.tmdb_id
-     WHERE mr.id=? AND mr.subject_type='series' AND sr.id=ep.series_id AND sr.tmdb_id=? AND `+requestEpisodeScope+`)
+   AND `+scope+`
  ORDER BY CASE WHEN ep.state IN ('failed','import_failed') OR ep.last_error<>'' THEN 0 ELSE 1 END,
-   ep.season,ep.number LIMIT ?`, request.SubjectID, request.ID, request.TMDBID, limit)
+   ep.season,ep.number LIMIT ?`, args...)
 
 	if err != nil {
 		return nil, fmt.Errorf("list request %d diagnostic episodes: %w", request.ID, err)
@@ -232,8 +240,16 @@ func (r *RequestRepository) ListPage(ctx context.Context, serverID, userID strin
 	if strings.TrimSpace(serverID) == "" || strings.TrimSpace(userID) == "" {
 		return nil, errors.New("list media requests requires server_id and user_id")
 	}
-	rows, err := r.s.ro.QueryContext(ctx, `WITH selected_requests AS MATERIALIZED (
- SELECT * FROM media_requests mr WHERE server_id=? AND user_id=? AND (?=0 OR (cancelled_at IS NULL AND (
+	return r.listRows(ctx, `SELECT `+requestIdentityColumns+`,cancelled_at,seasons_json FROM media_requests WHERE server_id=? AND user_id=?`,
+		[]any{serverID, userID}, offset, attention)
+}
+
+// listRows describes the rows of source, a query with the identity columns of
+// media_requests. Attention keeps only rows with something to fix.
+func (r *RequestRepository) listRows(ctx context.Context, source string, args []any, offset int, attention bool) ([]model.MediaRequest, error) {
+	args = append(slices.Clone(args), attention, model.MediaRequestListLimit, offset, FormatTime(r.s.nowUTC()))
+	rows, err := r.s.ro.QueryContext(ctx, `WITH request_rows AS (`+source+`), selected_requests AS MATERIALIZED (
+ SELECT * FROM request_rows mr WHERE (?=0 OR (cancelled_at IS NULL AND (
  (mr.subject_type='movie' AND NOT EXISTS(SELECT 1 FROM movies m WHERE m.id=mr.subject_id AND m.tmdb_id=mr.tmdb_id AND m.state NOT IN ('failed','import_failed')))
  OR (mr.subject_type='series' AND (
    NOT EXISTS(SELECT 1 FROM series sr WHERE sr.id=mr.subject_id AND sr.tmdb_id=mr.tmdb_id)
@@ -332,7 +348,7 @@ LEFT JOIN series sr ON mr.subject_type='series' AND sr.id=mr.subject_id AND sr.t
 LEFT JOIN episode_summary e ON mr.subject_type='series' AND e.request_id=mr.id
 LEFT JOIN movie_progress mp ON mp.subject_id=m.id AND mr.subject_type='movie'
 LEFT JOIN series_progress sp ON sp.request_id=mr.id AND mr.subject_type='series'
-ORDER BY mr.requested_at DESC,mr.id DESC`, serverID, userID, attention, model.MediaRequestListLimit, offset, FormatTime(r.s.nowUTC()))
+ORDER BY mr.requested_at DESC,mr.id DESC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list media requests: %w", err)
 	}

@@ -57,6 +57,10 @@ var (
 	// Anime absolute numbering: "Show - 034", "Show - 034v2", "Show E034".
 	reAbsoluteDash = regexp.MustCompile(`\s-\s(\d{1,4})(?:v\d)?\b`)
 	reAbsoluteE    = regexp.MustCompile(`(?i)\be(?:p)?(\d{2,4})\b`)
+	// What may follow the number: the end of a batch ("01-13", "01 ~ 13"), or
+	// the rest of a recap's "12.5", whose dot is a space by now. "5 1" is audio.
+	reAbsoluteEnd      = regexp.MustCompile(`^(\s?~\s?|-|\s-\s)(\d{1,4})(?:v\d)?\b`)
+	reAbsoluteFraction = regexp.MustCompile(`^\s5(?:$|\s(?:[^1\s]|1\S))`)
 )
 
 // matchEpisodeMarker tries every TV pattern and returns the index where the
@@ -169,8 +173,11 @@ func matchEpisodeMarker(s, lower string, p *Parsed) int {
 	if m := reAbsoluteDash.FindStringSubmatchIndex(s); m != nil {
 		n := atoi(s[m[2]:m[3]])
 		// Reject 4-digit values that are really years, and 0.
-		if plausibleAbsolute(n) {
-			consider(m[0], func() { p.AbsoluteEp = n })
+		if tail := s[m[1]:]; reAbsoluteFraction.MatchString(tail) {
+			// Episode 12.5 is a recap, not episode 12.
+			consider(m[0], func() {})
+		} else if plausibleAbsolute(n) {
+			consider(m[0], func() { p.AbsoluteEp, p.AbsoluteEnd = n, absoluteEnd(tail, n) })
 		}
 	}
 
@@ -281,14 +288,39 @@ func splitTrailingYear(title string) (string, int) {
 }
 
 // absoluteAfterMarker finds anime absolute numbering that follows a season
-// marker: "Show S02 - 27 [1080p]".
-func absoluteAfterMarker(rest string) int {
-	if m := reAbsoluteDash.FindStringSubmatch(rest); m != nil {
-		if n := atoi(m[1]); plausibleAbsolute(n) {
-			return n
+// marker: "Show S02 - 27 [1080p]". padded reports a number of two or more digits.
+func absoluteAfterMarker(rest string) (first, last int, padded bool) {
+	m := reAbsoluteDash.FindStringSubmatchIndex(rest)
+	if m == nil || reAbsoluteFraction.MatchString(rest[m[1]:]) {
+		return 0, 0, false
+	}
+	n := atoi(rest[m[2]:m[3]])
+	if !plausibleAbsolute(n) {
+		return 0, 0, false
+	}
+	return n, absoluteEnd(rest[m[1]:], n), m[3]-m[2] >= 2
+}
+
+// absoluteEnd returns the last episode of a batch that starts at first, given
+// the text after the first number, or 0 for a single episode. A spaced dash
+// usually introduces an episode title, so it is a range only when nothing but
+// quality tokens follow.
+func absoluteEnd(tail string, first int) int {
+	m := reAbsoluteEnd.FindStringSubmatchIndex(tail)
+	if m == nil {
+		return 0
+	}
+	last := atoi(tail[m[4]:m[5]])
+	if last <= first || !plausibleAbsolute(last) {
+		return 0
+	}
+	if tail[m[2]:m[3]] == " - " {
+		next := strings.Fields(tail[m[1]:])
+		if len(next) > 0 && next[0] != "(" && !boundaryTokens[strings.ToLower(next[0])] {
+			return 0
 		}
 	}
-	return 0
+	return last
 }
 
 // plausibleAbsolute rejects 0 and values that are really years.

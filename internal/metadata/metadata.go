@@ -26,6 +26,9 @@ type Series struct {
 	Aliases        []string `json:"aliases,omitempty"`
 	Overview       string   `json:"overview,omitempty"`
 	PosterURL      string   `json:"poster_url,omitempty"`
+	// AnimeSuggested is the provider's own classification, offered as the
+	// default when the series is added.
+	AnimeSuggested bool `json:"anime_suggested"`
 }
 
 type Episode struct {

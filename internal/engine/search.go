@@ -14,7 +14,6 @@ import (
 
 	"github.com/TechXTT/reelay/internal/indexer"
 	"github.com/TechXTT/reelay/internal/model"
-	"github.com/TechXTT/reelay/internal/parser"
 	"github.com/TechXTT/reelay/internal/scoring"
 	"github.com/TechXTT/reelay/internal/store"
 )
@@ -432,7 +431,10 @@ func (e *Engine) processSearchTarget(ctx context.Context, target searchTarget, p
 	locks := []*store.ItemLock{lock}
 	if target.subject == model.SubjectEpisode {
 		packLocks, failure, packErr := e.lockPackEpisodes(ctx, target.episodes, target.id,
-			best.Parsed, "engine-season-pack", true)
+			func(episode model.Episode) bool {
+				covered, _ := best.Parsed.CoversNumber(episode.Numbering(target.sizes[episode.Season]), target.want.IsAnime)
+				return covered
+			}, "engine-season-pack", true)
 		if packErr != nil {
 			reason := "pack_coordination_error"
 			if failure == packLockBusy {
@@ -491,14 +493,14 @@ const (
 )
 
 // lockPackEpisodes locks every still-wanted episode among candidates that the
-// parsed release covers, in ascending ID order, excluding primaryID which the
+// release covers, in ascending ID order, excluding primaryID which the
 // caller already holds. With refresh set each episode is re-read first because
 // candidates may be stale. On failure nothing stays locked.
 func (e *Engine) lockPackEpisodes(ctx context.Context, candidates []model.Episode, primaryID int64,
-	parsed parser.Parsed, reason string, refresh bool) ([]*store.ItemLock, packLockFailure, error) {
+	covers func(model.Episode) bool, reason string, refresh bool) ([]*store.ItemLock, packLockFailure, error) {
 	covered := make([]model.Episode, 0, len(candidates))
 	for _, episode := range candidates {
-		if episode.ID != primaryID && parsed.CoversEpisode(episode.Season, episode.Number) {
+		if episode.ID != primaryID && covers(episode) {
 			covered = append(covered, episode)
 		}
 	}

@@ -75,7 +75,7 @@ Effort is a rough guess: **S** about a day, **M** a few days, **L** a week or mo
    go build, vet, staticcheck, `go test ./internal/... ./cmd/...` including new
    config, store, engine and API tests, and `npm run build`; the view was not
    checked in a browser.
-8. **Anime episode-number mapping (M).** Metadata comes from TVmaze only. Map
+8. **Anime episode-number mapping (M).** *Delivered in v0.3.0.* Metadata comes from TVmaze only. Map
    absolute episode numbers to season/episode numbers (the way XEM or AniDB do
    it) so anime packs match and import correctly.
 9. **Score explanation on the dashboard (S).** Show each candidate's score

@@ -16,6 +16,7 @@ type searchTarget struct {
 	seriesID int64
 	want     model.Wanted
 	episodes []model.Episode
+	sizes    map[int]int
 	profile  model.QualityProfile
 	runtime  int
 	attempts int
@@ -61,6 +62,8 @@ func (e *Engine) dueTargets(ctx context.Context) ([]searchTarget, error) {
 		series        model.Series
 		episodes      []model.Episode
 		wantedNumbers map[int][]int
+		sizes         map[int]int
+		missing       []model.EpisodeNumber
 	}
 	seriesCache := map[int64]seriesSearchData{}
 
@@ -75,11 +78,12 @@ func (e *Engine) dueTargets(ctx context.Context) ([]searchTarget, error) {
 			if err != nil {
 				return nil, err
 			}
-			cached = seriesSearchData{series: series, wantedNumbers: map[int][]int{}}
+			cached = seriesSearchData{series: series, wantedNumbers: map[int][]int{}, sizes: model.SeasonSizes(seriesEpisodes)}
 			for _, candidate := range seriesEpisodes {
 				if candidate.State == model.StateWanted {
 					cached.episodes = append(cached.episodes, candidate)
 					cached.wantedNumbers[candidate.Season] = append(cached.wantedNumbers[candidate.Season], candidate.Number)
+					cached.missing = append(cached.missing, candidate.Numbering(cached.sizes[candidate.Season]))
 				}
 			}
 			seriesCache[episode.SeriesID] = cached
@@ -91,11 +95,12 @@ func (e *Engine) dueTargets(ctx context.Context) ([]searchTarget, error) {
 		}
 		out = append(out, searchTarget{subject: model.SubjectEpisode, id: episode.ID, seriesID: series.ID,
 			want: model.Wanted{Kind: model.SubjectEpisode, Title: series.Title,
+				Year: series.Year, SeasonSize: cached.sizes[episode.Season], WantedNumbers: cached.missing,
 				Aliases: series.Aliases, Season: episode.Season, Episode: episode.Number,
 				AbsoluteEp: episode.AbsoluteNumber, IsAnime: series.IsAnime,
 				WantedEpisodes: cached.wantedNumbers[episode.Season]},
-			episodes: cached.episodes,
-			profile:  p, runtime: series.RuntimeMinutes, attempts: episode.SearchAttempts,
+			episodes: cached.episodes, sizes: cached.sizes,
+			profile: p, runtime: series.RuntimeMinutes, attempts: episode.SearchAttempts,
 			category: e.cfg.Downloader.CategoryTV,
 			savePath: e.cfg.Downloader.SavePathTV, imported: importedQuality(episode.ImportedQuality)})
 	}

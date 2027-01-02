@@ -56,7 +56,7 @@ func (r *DecisionRepository) CandidatesLimit(ctx context.Context, subject model.
 		return nil, fmt.Errorf("list candidates: %w", err)
 	}
 	defer rows.Close()
-	var out []model.CandidateEvaluation
+	out := make([]model.CandidateEvaluation, 0)
 	for rows.Next() {
 		var v model.CandidateEvaluation
 		var accepted int

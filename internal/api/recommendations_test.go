@@ -102,7 +102,7 @@ func TestJellyfinSyncEventsAndRecommendationDismissal(t *testing.T) {
 		t.Fatalf("action=%d %s", action.Code, action.Body.String())
 	}
 	empty := do(t, handler, http.MethodGet, "/api/v1/recommendations?server_id=server&user_id=user&media_type=movie", authed())
-	if !bytes.Contains(empty.Body.Bytes(), []byte(`"items":null`)) {
+	if !bytes.Contains(empty.Body.Bytes(), []byte(`"items":[]`)) {
 		t.Fatalf("active list=%s", empty.Body.String())
 	}
 }

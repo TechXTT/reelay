@@ -225,7 +225,7 @@ func seasonPackComponent(c Candidate, in Input) (Component, bool) {
 	}
 
 	covered := parser.WantedEpisodesCovered(c.Parsed, *in.Want)
-	isPack := c.Parsed.IsSeasonPack || len(c.Parsed.Episodes) > 1
+	isPack := c.Parsed.IsSeasonPack || len(c.Parsed.Episodes) > 1 || c.Parsed.AbsoluteEnd > 0
 
 	if covered >= 2 {
 		points := in.Weights.SeasonPackWeight

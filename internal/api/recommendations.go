@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -261,13 +262,13 @@ func (s *Server) handleRecommendationPreview(w http.ResponseWriter, r *http.Requ
 		MediaType:      rec.MediaType,
 		Overview:       detail.Overview,
 		PosterURL:      detail.PosterURL,
-		Genres:         detail.Genres,
-		People:         detail.People,
+		Genres:         orEmpty(detail.Genres),
+		People:         orEmpty(detail.People),
 		RuntimeMinutes: detail.RuntimeMinutes,
 		VoteAverage:    detail.VoteAverage,
 		VoteCount:      detail.VoteCount,
-		Videos:         detail.Videos,
-		Seasons:        detail.Seasons,
+		Videos:         orEmpty(detail.Videos),
+		Seasons:        orEmpty(detail.Seasons),
 	})
 }
 
@@ -510,16 +511,7 @@ func (s *Server) requestMovie(ctx context.Context, rec model.Recommendation, pro
 func (s *Server) requestSeries(ctx context.Context, rec model.Recommendation, profile model.QualityProfile, monitorMode string, createIfMissing bool) (any, bool, error) {
 	existing, err := s.store.Series().GetByTMDBID(ctx, rec.TMDBID)
 	if err == nil {
-		changed := false
-		widenLatestSeason := monitorMode == string(model.MonitorLatestSeason) && (existing.MonitorMode == model.MonitorFutureOnly || existing.MonitorMode == model.MonitorNone)
-		widenAll := monitorMode == string(model.MonitorAll) && existing.MonitorMode != model.MonitorAll
-		widenFuture := monitorMode == string(model.MonitorFutureOnly) && existing.MonitorMode == model.MonitorNone
-		if existing.Status == model.SeriesFollowing && (widenLatestSeason || widenAll || widenFuture) {
-			existing.MonitorMode = model.MonitorMode(monitorMode)
-			existing, err = s.store.Series().Update(ctx, existing)
-			changed = err == nil
-		}
-		return existing, changed, err
+		return s.widenSeries(ctx, existing, monitorMode)
 	}
 	if !errors.Is(err, store.ErrNotFound) {
 		return nil, false, err
@@ -538,10 +530,45 @@ func (s *Server) requestSeries(ctx context.Context, rec model.Recommendation, pr
 	if err != nil {
 		return nil, false, err
 	}
+	// A series added in Reelay has no TMDB id yet. Link it to the request instead
+	// of adding the show twice.
+	if series.TVmazeID > 0 {
+		existing, err := s.store.Series().GetByTVmazeID(ctx, series.TVmazeID)
+		if err == nil {
+			if existing.TMDBID != 0 {
+				return nil, false, fmt.Errorf("series %d is already linked to TMDB id %d", existing.ID, existing.TMDBID)
+			}
+			existing.TMDBID = rec.TMDBID
+			if existing, err = s.store.Series().Update(ctx, existing); err != nil {
+				return nil, false, err
+			}
+			return s.widenSeries(ctx, existing, monitorMode)
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, false, err
+		}
+	}
 	mode := model.MonitorFutureOnly
 	if monitorMode != "" {
 		mode = model.MonitorMode(monitorMode)
 	}
-	created, err := s.store.Series().Create(ctx, model.Series{Title: series.Title, Year: series.Year, TVmazeID: series.TVmazeID, TMDBID: rec.TMDBID, IMDBID: series.IMDBID, Aliases: series.Aliases, MonitorMode: mode, Status: model.SeriesFollowing, ProfileID: profile.ID, RootFolder: s.cfg.Library.TVRoot, RuntimeMinutes: series.RuntimeMinutes})
+	created, err := s.store.Series().Create(ctx, model.Series{Title: series.Title, Year: series.Year, TVmazeID: series.TVmazeID, TMDBID: rec.TMDBID, IMDBID: series.IMDBID, Aliases: series.Aliases, IsAnime: series.AnimeSuggested, MonitorMode: mode, Status: model.SeriesFollowing, ProfileID: profile.ID, RootFolder: s.cfg.Library.TVRoot, RuntimeMinutes: series.RuntimeMinutes})
 	return created, err == nil, err
+}
+
+// widenSeries extends a followed series to what a request asks for. It never
+// narrows it.
+func (s *Server) widenSeries(ctx context.Context, existing model.Series, monitorMode string) (any, bool, error) {
+	var err error
+
+	changed := false
+	widenLatestSeason := monitorMode == string(model.MonitorLatestSeason) && (existing.MonitorMode == model.MonitorFutureOnly || existing.MonitorMode == model.MonitorNone)
+	widenAll := monitorMode == string(model.MonitorAll) && existing.MonitorMode != model.MonitorAll
+	widenFuture := monitorMode == string(model.MonitorFutureOnly) && existing.MonitorMode == model.MonitorNone
+	if existing.Status == model.SeriesFollowing && (widenLatestSeason || widenAll || widenFuture) {
+		existing.MonitorMode = model.MonitorMode(monitorMode)
+		existing, err = s.store.Series().Update(ctx, existing)
+		changed = err == nil
+	}
+	return existing, changed, err
 }

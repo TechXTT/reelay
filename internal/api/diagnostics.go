@@ -46,6 +46,12 @@ func (s *Server) handleRequestDiagnostics(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return err
 	}
+	return s.replyDiagnostics(w, r, request)
+}
+
+// replyDiagnostics explains the searches behind a request, or behind a title
+// when the request stands for one (see titleRequest).
+func (s *Server) replyDiagnostics(w http.ResponseWriter, r *http.Request, request model.MediaRequest) error {
 	subjects, err := s.diagnosticSubjects(r.Context(), request)
 	if err != nil {
 		return err
@@ -81,14 +87,35 @@ func (s *Server) diagnosticSubjects(ctx context.Context, request model.MediaRequ
 		return nil, err
 	}
 	for _, episode := range episodes {
-		title := fmt.Sprintf("S%02dE%02d", episode.Season, episode.Number)
-		if episode.Title != "" {
-			title += " · " + episode.Title
-		}
-		subjects = append(subjects, diagnosticSubject{Type: model.SubjectEpisode, ID: episode.ID, Title: title, State: episode.State, Error: episode.LastError,
-			SearchAttempts: episode.SearchAttempts, NextSearchAt: episode.NextSearchAt, chosenReleaseID: episode.ChosenReleaseID})
+		subjects = append(subjects, episodeSubject(episode))
 	}
 	return subjects, nil
+}
+
+func episodeSubject(episode model.Episode) diagnosticSubject {
+	title := fmt.Sprintf("S%02dE%02d", episode.Season, episode.Number)
+	if episode.Title != "" {
+		title += " · " + episode.Title
+	}
+	return diagnosticSubject{Type: model.SubjectEpisode, ID: episode.ID, Title: title, State: episode.State, Error: episode.LastError,
+		SearchAttempts: episode.SearchAttempts, NextSearchAt: episode.NextSearchAt, chosenReleaseID: episode.ChosenReleaseID}
+}
+
+// handleEpisodeDiagnostics explains the searches for one episode, in any state.
+func (s *Server) handleEpisodeDiagnostics(w http.ResponseWriter, r *http.Request, id int64) error {
+	episode, err := s.store.Episodes().Get(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		return NotFound("episode %d not found", id)
+	}
+	if err != nil {
+		return err
+	}
+	subject := episodeSubject(episode)
+	if err := s.fillDiagnostics(r.Context(), &subject, false); err != nil {
+		return err
+	}
+	return reply(w, r, http.StatusOK, map[string]any{"subjects": []diagnosticSubject{subject},
+		"subject_limit": 1, "candidate_limit": diagnosticCandidateLimit})
 }
 
 // fillDiagnostics adds recent transitions, the last search time and scored candidates.
@@ -155,16 +182,20 @@ type requestGrabRequest struct {
 }
 
 func (s *Server) handleRequestGrab(w http.ResponseWriter, r *http.Request, id int64) error {
+	request, err := s.store.Requests().Get(r.Context(), id)
+	if err != nil {
+		return NotFound("request not found")
+	}
+	return s.grabForRequest(w, r, request)
+}
+
+func (s *Server) grabForRequest(w http.ResponseWriter, r *http.Request, request model.MediaRequest) error {
 	body, err := decodeJSON[requestGrabRequest](r)
 	if err != nil {
 		return err
 	}
 	if s.engine == nil {
 		return Unavailable("engine is unavailable")
-	}
-	request, err := s.store.Requests().Get(r.Context(), id)
-	if err != nil {
-		return NotFound("request not found")
 	}
 	if request.CancelledAt != nil {
 		return Conflict("request has been withdrawn")

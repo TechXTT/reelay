@@ -1059,7 +1059,7 @@ func (r *SubtitleRepository) ListCoverage(ctx context.Context, filter SubtitleCo
 	var args = []any{filter.ServerID, filter.Status, filter.Language, filter.Language, filter.Status, filter.MediaType, filter.MediaType, filter.Library, filter.Library}
 	var total int
 	var rows *sql.Rows
-	var values []SubtitleCoverage
+	var values = []SubtitleCoverage{}
 	var index = make(map[string]int)
 	var err = r.s.ro.QueryRowContext(ctx, `SELECT COUNT(*) FROM subtitle_coverage `+where, args...).Scan(&total)
 
@@ -1134,7 +1134,7 @@ func (r *SubtitleRepository) ListCoverage(ctx context.Context, filter SubtitleCo
 // leaves the language missing, so it can be requested again.
 func subtitleLanguageStates(source SubtitleCoverage, asked string) []SubtitleLanguageState {
 	var known = source.Status != SubtitleUnknown
-	var states []SubtitleLanguageState
+	var states = []SubtitleLanguageState{}
 	var jobs = make(map[string]SubtitleJobState, len(source.Jobs))
 	var languages = slices.Clone(source.SubtitleLanguages)
 
@@ -1181,7 +1181,7 @@ func subtitleLanguageStates(source SubtitleCoverage, asked string) []SubtitleLan
 func (r *SubtitleRepository) ListJobs(ctx context.Context, serverID, state string, limit, offset int) ([]SubtitleJob, int, error) {
 	var total int
 	var rows *sql.Rows
-	var values []SubtitleJob
+	var values = []SubtitleJob{}
 	var err = r.s.ro.QueryRowContext(ctx, `SELECT COUNT(*) FROM subtitle_jobs WHERE server_id=? AND (?='' OR state=?)`, serverID, state, state).Scan(&total)
 
 	if err != nil {

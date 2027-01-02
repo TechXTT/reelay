@@ -195,6 +195,9 @@ func Evaluate(in Input) Result {
 	for _, rel := range in.Releases {
 		c := Candidate{Release: rel, Parsed: parser.Parse(rel.Title)}
 
+		if e.matcher != nil {
+			c.Parsed = e.matcher.Resolve(c.Parsed)
+		}
 		if cat, reason := e.reject(&c); cat != "" {
 			c.RejectedBy = cat
 			c.Reason = reason

@@ -59,7 +59,8 @@ func requiredText(field, value string) error {
 
 func collectRows[T any](rows *sql.Rows, scan func(scanner) (T, error)) ([]T, error) {
 	defer rows.Close()
-	var values []T
+	// Never nil: these lists are served as JSON, where nil would become null.
+	values := make([]T, 0)
 	for rows.Next() {
 		value, err := scan(rows)
 		if err != nil {

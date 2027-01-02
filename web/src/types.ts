@@ -94,9 +94,11 @@ export interface Series {
   monitor_mode: SeriesMonitorMode;
   status: SeriesStatus;
   quality_profile_id: number;
+  is_anime: boolean;
 }
 
 export interface SeriesPatch {
+  is_anime?: boolean;
   profile_id?: number;
   monitor_mode?: SeriesMonitorMode;
   status?: SeriesStatus;
@@ -106,6 +108,10 @@ export interface Episode {
   id: number;
   season: number;
   number: number;
+  // Counted from the start of the series; only set for anime, and only when certain.
+  absolute_number?: number;
+  last_error?: string;
+  search_attempts?: number;
   title?: string;
   air_date?: string | null;
   state: string;
@@ -241,8 +247,27 @@ export interface Trial {
   rating: number;
 }
 
+export type RequestSource = "reelay" | "jellyfin";
+
+export interface Requester {
+  request_id: number;
+  display_name: string;
+  user_id: string;
+  requested_at: string;
+  cancelled_at?: string;
+}
+
+// One user's request, or in the operator's list of everything one tracked title.
+// A title has no user_id; without an id it is addressed by subject_id.
 export interface MediaRequest {
   id: number;
+  user_id: string;
+  subject_id: number;
+  sources?: RequestSource[];
+  requesters?: Requester[] | null;
+  quality_profile?: string;
+  added_at?: string;
+  last_activity_at?: string;
   title: string;
   year: number;
   media_type: MediaType;
@@ -272,8 +297,7 @@ export interface MediaRequest {
   trial?: Trial;
 }
 
-export interface RequestListResponse {
-  items: MediaRequest[];
+export interface RequestListResponse extends ItemList<MediaRequest> {
   has_more: boolean;
 }
 
@@ -301,11 +325,11 @@ export interface DiagnosticSubject {
   next_search_at?: string;
   last_search_at?: string;
   history?: StateTransition[] | null;
-  candidates: DiagnosticCandidate[];
+  candidates?: DiagnosticCandidate[] | null;
 }
 
 export interface DiagnosticsResponse {
-  subjects: DiagnosticSubject[];
+  subjects?: DiagnosticSubject[] | null;
   subject_limit: number;
   candidate_limit: number;
 }
@@ -317,6 +341,7 @@ export interface MetadataMatch {
   poster_url?: string;
   tmdb_id?: number;
   tvmaze_id?: number;
+  anime_suggested?: boolean;
 }
 
 export interface MetadataSearchResponse {
